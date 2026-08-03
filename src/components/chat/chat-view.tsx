@@ -110,8 +110,11 @@ export function ChatView({
   chatId,
   initialHistory,
   segmentStatuses,
+  initialDraft = '',
 }: {
   chatId: string | null
+  /** Prefilled composer text, e.g. an example prompt from the dashboard. */
+  initialDraft?: string
   /** The stored transcript, in the same content-block shape the API replays. */
   initialHistory: { role: 'user' | 'assistant'; content: unknown }[]
   /** Live status per segment, so a reloaded card knows it was already approved. */
@@ -354,15 +357,34 @@ export function ChatView({
 
   const stop = useCallback(() => abortRef.current?.abort(), [])
 
+  /**
+   * Only the newest proposal is actionable.
+   *
+   * A conversation that refines a plan leaves earlier cards on screen, each
+   * with a live Approve button pointing at its own segment. Approving a stale
+   * one spends money on targeting the user already moved away from — so every
+   * card but the last is rendered inert.
+   */
+  const latestPlanId = useMemo(() => {
+    let latest: string | null = null
+    for (const message of messages) {
+      if (message.role !== 'assistant') continue
+      for (const block of message.blocks) {
+        if (block.type === 'tool_use' && block.name === 'propose_search_plan') {
+          latest = String(block.id)
+        }
+      }
+    }
+    return latest
+  }, [messages])
+
   const isEmpty = messages.length === 0
 
   return (
-    // A definite height, not just `flex-1`. The app shell's `body` is
-    // `min-h-full`, which is a floor rather than a fixed height, so a flex
-    // chain alone lets the transcript push the whole document taller than the
-    // viewport and the page scrolls behind the composer. Subtracting the
-    // h-12 PageHeader pins the conversation so only the message list scrolls.
-    <div className="flex h-[calc(100dvh-3rem)] min-h-0 flex-1 flex-col">
+    // `min-h-0` is what lets the transcript scroll instead of growing: the
+    // shell is clamped to the viewport in the root layout, so every region
+    // below it must be allowed to shrink below its content height.
+    <div className="flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -384,7 +406,7 @@ export function ChatView({
               </div>
               <p className="mb-5 max-w-lg text-[13px] leading-relaxed text-muted-foreground">
                 Describe them in plain English. I&apos;ll turn that into a
-                structured profile and a costed search plan — and nothing runs
+                structured profile and a clear search plan — and nothing runs
                 until you approve it.
               </p>
               <div className="flex flex-wrap gap-2">
@@ -414,6 +436,7 @@ export function ChatView({
                     onRequestChanges={focusComposer}
                     isStreaming={isStreaming}
                     segmentStatuses={segmentStatuses}
+                    latestPlanId={latestPlanId}
                   />
                 ),
               )}
@@ -458,6 +481,7 @@ export function ChatView({
 
       <Composer
         ref={composerRef}
+        initialDraft={initialDraft}
         onSend={send}
         onStop={stop}
         isStreaming={isStreaming}
@@ -495,6 +519,7 @@ function AssistantTurn({
   onRequestChanges,
   isStreaming,
   segmentStatuses,
+  latestPlanId,
 }: {
   blocks: ContentBlock[]
   toolResults: Record<string, PlanResult>
@@ -502,6 +527,7 @@ function AssistantTurn({
   onRequestChanges: () => void
   isStreaming: boolean
   segmentStatuses: Record<string, string>
+  latestPlanId: string | null
 }) {
   return (
     <div className={cn('space-y-1')}>
@@ -524,6 +550,9 @@ function AssistantTurn({
               // offering the button again invites a second approval on work
               // that is already under way.
               initialApproved={Boolean(status && status !== 'proposed')}
+              isSuperseded={
+                latestPlanId !== null && String(block.id) !== latestPlanId
+              }
               onApprove={onApprove}
               onRequestChanges={onRequestChanges}
               isStreaming={isStreaming}

@@ -24,11 +24,15 @@ export const metadata: Metadata = {
  */
 export default async function ChatThreadPage({
   params,
+  searchParams,
 }: {
-  // Next 16: dynamic route params are async.
+  // Next 16: dynamic route params and searchParams are async.
   params: Promise<{ id: string }>
+  searchParams: Promise<{ q?: string | string[] }>
 }) {
   const { id } = await params
+  const { q } = await searchParams
+  const draft = Array.isArray(q) ? (q[0] ?? '') : (q ?? '')
 
   const chat = await loadChat(id)
   if (!chat) notFound()
@@ -46,6 +50,7 @@ export default async function ChatThreadPage({
         chatId={id}
         initialHistory={chat.messages}
         segmentStatuses={segmentStatuses}
+        initialDraft={draft}
       />
     </>
   )

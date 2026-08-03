@@ -12,7 +12,7 @@ export default function RunsPage() {
     <>
       <PageHeader
         title="Runs"
-        description="Scrape and verification runs, with items, cost and status."
+        description="Search and verification activity."
       />
       <RunsTable />
     </>

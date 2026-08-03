@@ -68,6 +68,7 @@ export function PlanCard({
   onRequestChanges,
   isStreaming = false,
   initialApproved = false,
+  isSuperseded = false,
 }: {
   input: PlanInput
   result?: PlanResult
@@ -77,6 +78,12 @@ export function PlanCard({
   isStreaming?: boolean
   /** Set when a reloaded transcript shows this plan was already approved. */
   initialApproved?: boolean
+  /**
+   * A newer plan has replaced this one. Superseded cards stay visible as a
+   * record of the conversation but must not be approvable — approving stale
+   * targeting spends money on an ICP the user already moved away from.
+   */
+  isSuperseded?: boolean
 }) {
   const [state, setState] = useState<'idle' | 'approving' | 'approved'>(
     initialApproved ? 'approved' : 'idle',
@@ -99,7 +106,7 @@ export function PlanCard({
   })
 
   async function handleApprove() {
-    if (!segmentId || state !== 'idle' || isStreaming) return
+    if (!segmentId || state !== 'idle' || isStreaming || isSuperseded) return
     setState('approving')
     try {
       await onApprove(segmentId, stage)
@@ -110,7 +117,12 @@ export function PlanCard({
   }
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border bg-card shadow-sm">
+    <div
+      className={cn(
+        'my-3 overflow-hidden rounded-xl border bg-card shadow-sm',
+        isSuperseded && 'opacity-60',
+      )}
+    >
       <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3">
         <h3 className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-tight">
           {input.name || 'Proposed plan'}
@@ -156,6 +168,11 @@ export function PlanCard({
           </p>
         ) : null}
 
+        {isSuperseded ? (
+          <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            Superseded
+          </span>
+        ) : (
         <div className="flex items-center gap-2">
           <Button
             size="sm"
@@ -185,6 +202,7 @@ export function PlanCard({
             Ask for changes
           </Button>
         </div>
+        )}
       </div>
     </div>
   )

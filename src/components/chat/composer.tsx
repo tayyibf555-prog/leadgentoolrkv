@@ -17,7 +17,13 @@
  * bad thing to discover in front of a client.
  */
 
-import { forwardRef, useImperativeHandle, useRef, useState } from 'react'
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react'
 import { ArrowUpIcon, SquareIcon } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
@@ -34,14 +40,27 @@ export const Composer = forwardRef<
     onSend: (text: string) => void
     onStop: () => void
     isStreaming: boolean
+    /** Prefilled text the user is expected to edit before sending. */
+    initialDraft?: string
   }
->(function Composer({ onSend, onStop, isStreaming }, ref) {
-  const [value, setValue] = useState('')
+>(function Composer({ onSend, onStop, isStreaming, initialDraft = '' }, ref) {
+  const [value, setValue] = useState(initialDraft)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   useImperativeHandle(ref, () => ({
     focus: () => textareaRef.current?.focus(),
   }))
+
+  // A prefilled prompt arrives from elsewhere in the app, so the caret has to
+  // be put where the user can act on it. Deliberately not auto-sent: the point
+  // of an example is that it is a starting point to edit.
+  useEffect(() => {
+    if (!initialDraft) return
+    const node = textareaRef.current
+    if (!node) return
+    node.focus()
+    node.setSelectionRange(node.value.length, node.value.length)
+  }, [initialDraft])
 
   function submit() {
     const text = value.trim()

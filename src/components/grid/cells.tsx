@@ -121,7 +121,7 @@ export function VerificationChip({
 // --- sources ----------------------------------------------------------------
 
 const SOURCE_LABEL: Record<string, string> = {
-  leads_finder: 'B2B DB',
+  leads_finder: 'B2B Database',
   linkedin_search: 'LinkedIn',
   linkedin_employees: 'LinkedIn',
   google_places: 'Maps',

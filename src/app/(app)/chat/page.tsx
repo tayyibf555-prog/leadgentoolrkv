@@ -17,14 +17,31 @@ export const metadata: Metadata = {
  * refusing the insert — the chat still opens, just unsaved: losing the ability
  * to talk would be worse than losing the transcript.
  */
-export default async function ChatEntryPage() {
+export default async function ChatEntryPage({
+  searchParams,
+}: {
+  // Next 16: searchParams is async.
+  searchParams: Promise<{ q?: string | string[] }>
+}) {
+  const { q } = await searchParams
+  const draft = Array.isArray(q) ? (q[0] ?? '') : (q ?? '')
+
   const chatId = await createChat()
-  if (chatId) redirect(`/chat/${chatId}`)
+  if (chatId) {
+    // Carried through so an example prompt survives the hop to the permalink.
+    const suffix = draft ? `?q=${encodeURIComponent(draft)}` : ''
+    redirect(`/chat/${chatId}${suffix}`)
+  }
 
   return (
     <>
       <PageHeader title="Chat" />
-      <ChatView chatId={null} initialHistory={[]} segmentStatuses={{}} />
+      <ChatView
+        chatId={null}
+        initialHistory={[]}
+        segmentStatuses={{}}
+        initialDraft={draft}
+      />
     </>
   )
 }

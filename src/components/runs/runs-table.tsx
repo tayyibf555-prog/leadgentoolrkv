@@ -12,6 +12,7 @@
  * of hammering the database forever.
  */
 
+import Link from 'next/link'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ActivityIcon, Loader2Icon, RefreshCwIcon, SquareIcon } from 'lucide-react'
 import { toast } from 'sonner'
@@ -195,7 +196,12 @@ export function RunsTable() {
       <EmptyState
         icon={ActivityIcon}
         title="No runs yet"
-        description="Approve a search plan in the co-pilot, or start a capped test run from /dev/run."
+        description="Approve a search plan in the co-pilot and it will appear here."
+        action={
+          <Button asChild size="sm">
+            <Link href="/chat">Open Co-Pilot</Link>
+          </Button>
+        }
       />
     )
   }
@@ -264,7 +270,7 @@ export function RunsTable() {
 
                 <TableCell className="text-right tabular-nums">
                   {run.cost_actual !== null ? (
-                    <span title="Actual cost reported by Apify">
+                    <span>
                       {formatUsd(run.cost_actual)}
                     </span>
                   ) : (
@@ -292,7 +298,7 @@ export function RunsTable() {
                         variant="ghost"
                         disabled={pending}
                         onClick={() => act.mutate({ id: run.id, action: 'sync' })}
-                        title="Re-read this run from Apify and ingest if it has finished"
+                        title="Check this run for new results"
                       >
                         <RefreshCwIcon
                           className={cn('size-3.5', pending && 'animate-spin')}
@@ -308,7 +314,7 @@ export function RunsTable() {
                         variant="ghost"
                         disabled={pending}
                         onClick={() => act.mutate({ id: run.id, action: 'abort' })}
-                        title="Stop this run on Apify"
+                        title="Stop this run"
                         className="text-muted-foreground hover:text-destructive"
                       >
                         <SquareIcon className="size-3.5" aria-hidden />
