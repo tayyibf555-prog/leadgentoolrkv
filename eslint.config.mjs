@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Agent worktrees (separate sessions) live under .claude/ — never lint them.
+    ".claude/**",
   ]),
 ]);
 
