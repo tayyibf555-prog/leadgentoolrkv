@@ -1,24 +1,30 @@
 import type { Metadata } from 'next'
+import { redirect } from 'next/navigation'
 
 import { ChatView } from '@/components/chat/chat-view'
 import { PageHeader } from '@/components/shell/page-header'
+import { createChat } from '@/lib/chat/persistence'
 
 export const metadata: Metadata = {
   title: 'Chat · Lead Gen Co-Pilot',
 }
 
 /**
- * The co-pilot, as a single conversation.
+ * `/chat` is an entry point, not a destination.
  *
- * There is deliberately no `/chat/[id]` routing yet: the transcript lives in
- * the client for now (see `ChatView`), so a chat id would address something
- * that cannot be reloaded. Threading lands with durable persistence.
+ * It mints a conversation and forwards to its permalink, so a reload has
+ * something to reload *into*. If the row cannot be created — no session, or RLS
+ * refusing the insert — the chat still opens, just unsaved: losing the ability
+ * to talk would be worse than losing the transcript.
  */
-export default function ChatPage() {
+export default async function ChatEntryPage() {
+  const chatId = await createChat()
+  if (chatId) redirect(`/chat/${chatId}`)
+
   return (
     <>
       <PageHeader title="Chat" />
-      <ChatView />
+      <ChatView chatId={null} initialHistory={[]} segmentStatuses={{}} />
     </>
   )
 }

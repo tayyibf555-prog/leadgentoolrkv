@@ -14,7 +14,7 @@
  * environment, so the durable transcript is not wired to the UI yet.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangleIcon, CheckCircle2Icon, SparklesIcon } from 'lucide-react'
 
 import { Composer, type ComposerHandle } from '@/components/chat/composer'
@@ -58,16 +58,83 @@ function nextId(prefix: string) {
   return `${prefix}-${messageCounter}`
 }
 
-export function ChatView() {
-  const [messages, setMessages] = useState<UiMessage[]>([])
-  const [toolResults, setToolResults] = useState<Record<string, PlanResult>>({})
+/**
+ * Rebuild the render model from a stored transcript.
+ *
+ * Tool-result turns carry no prose, so they are folded into `toolResults`
+ * rather than rendered — that map is what lets a persisted plan card show its
+ * server-assigned segment id and priced batch after a reload.
+ */
+function hydrate(history: ApiMessage[]): {
+  messages: UiMessage[]
+  toolResults: Record<string, PlanResult>
+} {
+  const messages: UiMessage[] = []
+  const toolResults: Record<string, PlanResult> = {}
+
+  for (const entry of history) {
+    const blocks: ContentBlock[] = Array.isArray(entry.content)
+      ? (entry.content as ContentBlock[])
+      : [{ type: 'text', text: String(entry.content ?? '') }]
+
+    if (entry.role === 'user') {
+      const results = blocks.filter((block) => block.type === 'tool_result')
+      if (results.length > 0) {
+        for (const result of results) {
+          try {
+            toolResults[String(result.tool_use_id)] = JSON.parse(
+              String(result.content ?? '{}'),
+            ) as PlanResult
+          } catch {
+            // Not a JSON payload — nothing this view can project.
+          }
+        }
+        continue
+      }
+
+      const text = blocks
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text ?? '')
+        .join('')
+      if (text.trim()) messages.push({ id: nextId('u'), role: 'user', text })
+      continue
+    }
+
+    messages.push({ id: nextId('a'), role: 'assistant', blocks })
+  }
+
+  return { messages, toolResults }
+}
+
+export function ChatView({
+  chatId,
+  initialHistory,
+  segmentStatuses,
+}: {
+  chatId: string | null
+  /** The stored transcript, in the same content-block shape the API replays. */
+  initialHistory: { role: 'user' | 'assistant'; content: unknown }[]
+  /** Live status per segment, so a reloaded card knows it was already approved. */
+  segmentStatuses: Record<string, string>
+}) {
+  const seed = useMemo(
+    () => hydrate(initialHistory as ApiMessage[]),
+    [initialHistory],
+  )
+
+  const [messages, setMessages] = useState<UiMessage[]>(seed.messages)
+  const [toolResults, setToolResults] = useState<Record<string, PlanResult>>(
+    seed.toolResults,
+  )
   const [streamingText, setStreamingText] = useState('')
   const [activeTool, setActiveTool] = useState<string | null>(null)
   const [isStreaming, setIsStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const historyRef = useRef<ApiMessage[]>([])
+  // Seeded from the database, then owned by the client exactly as before —
+  // the replay protocol is unchanged, only its starting point.
+  const historyRef = useRef<ApiMessage[]>(initialHistory as ApiMessage[])
   // Tool results for the iteration currently in flight. The API requires that
   // an assistant message containing `tool_use` blocks is followed *immediately*
   // by a user message carrying a `tool_result` for every one of those ids, and
@@ -120,7 +187,7 @@ export function ChatView() {
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: historyRef.current }),
+        body: JSON.stringify({ messages: historyRef.current, chatId }),
         signal: controller.signal,
       })
 
@@ -233,7 +300,7 @@ export function ChatView() {
       // Hand the caret back so a follow-up can be typed immediately.
       composerRef.current?.focus()
     }
-  }, [flushPendingToolResults])
+  }, [flushPendingToolResults, chatId])
 
   const send = useCallback(
     (text: string) => {
@@ -346,6 +413,7 @@ export function ChatView() {
                     onApprove={handleApprove}
                     onRequestChanges={focusComposer}
                     isStreaming={isStreaming}
+                    segmentStatuses={segmentStatuses}
                   />
                 ),
               )}
@@ -426,12 +494,14 @@ function AssistantTurn({
   onApprove,
   onRequestChanges,
   isStreaming,
+  segmentStatuses,
 }: {
   blocks: ContentBlock[]
   toolResults: Record<string, PlanResult>
   onApprove: (segmentId: string, stage: string) => Promise<void>
   onRequestChanges: () => void
   isStreaming: boolean
+  segmentStatuses: Record<string, string>
 }) {
   return (
     <div className={cn('space-y-1')}>
@@ -441,11 +511,19 @@ function AssistantTurn({
         }
 
         if (block.type === 'tool_use' && block.name === 'propose_search_plan') {
+          const result = toolResults[String(block.id)]
+          const status = result?.segment_id
+            ? segmentStatuses[result.segment_id]
+            : undefined
           return (
             <PlanCard
               key={index}
               input={block.input as PlanInput}
-              result={toolResults[String(block.id)]}
+              result={result}
+              // Anything past 'proposed' means this plan was already approved;
+              // offering the button again invites a second approval on work
+              // that is already under way.
+              initialApproved={Boolean(status && status !== 'proposed')}
               onApprove={onApprove}
               onRequestChanges={onRequestChanges}
               isStreaming={isStreaming}

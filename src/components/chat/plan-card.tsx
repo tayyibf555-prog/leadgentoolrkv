@@ -67,6 +67,7 @@ export function PlanCard({
   onApprove,
   onRequestChanges,
   isStreaming = false,
+  initialApproved = false,
 }: {
   input: PlanInput
   result?: PlanResult
@@ -74,8 +75,12 @@ export function PlanCard({
   onRequestChanges: () => void
   /** A turn in flight owns the request; approving into it orphans the stream. */
   isStreaming?: boolean
+  /** Set when a reloaded transcript shows this plan was already approved. */
+  initialApproved?: boolean
 }) {
-  const [state, setState] = useState<'idle' | 'approving' | 'approved'>('idle')
+  const [state, setState] = useState<'idle' | 'approving' | 'approved'>(
+    initialApproved ? 'approved' : 'idle',
+  )
 
   const stage = result?.stage ?? input.stage ?? 'test'
   const segmentId = result?.segment_id
