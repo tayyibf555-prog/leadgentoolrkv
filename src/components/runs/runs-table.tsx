@@ -13,6 +13,7 @@
  */
 
 import Link from 'next/link'
+import { useEffect, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ActivityIcon, Loader2Icon, RefreshCwIcon, SquareIcon } from 'lucide-react'
 import { toast } from 'sonner'
@@ -145,6 +146,42 @@ export function RunsTable() {
       return active ? 10_000 : false
     },
   })
+
+  // Auto-sync: while runs are in flight, reconcile each with Apify on an
+  // interval instead of waiting for a webhook (which never arrives in local
+  // dev) or a manual click. Silent — no toasts — and skips a tick rather than
+  // stacking requests if the previous sweep is still going. `ingest_failed` is
+  // deliberately excluded: retrying a permanently broken run every 8s would
+  // loop forever, so recovery stays behind the explicit Sync button.
+  const autoSyncBusy = useRef(false)
+  const activeKey = (runsQuery.data ?? [])
+    .filter((run) => NON_TERMINAL.includes(run.status as RunStatus))
+    .map((run) => run.id)
+    .join(',')
+
+  useEffect(() => {
+    if (!activeKey) return
+    const ids = activeKey.split(',')
+
+    const sweep = async () => {
+      if (autoSyncBusy.current) return
+      autoSyncBusy.current = true
+      try {
+        for (const id of ids) {
+          await fetch(`/api/runs/${id}/sync`, { method: 'POST' }).catch(() => {
+            /* transient network failure — next sweep retries */
+          })
+        }
+        void queryClient.invalidateQueries({ queryKey: ['runs'] })
+      } finally {
+        autoSyncBusy.current = false
+      }
+    }
+
+    void sweep()
+    const interval = setInterval(() => void sweep(), 8_000)
+    return () => clearInterval(interval)
+  }, [activeKey, queryClient])
 
   const act = useMutation({
     mutationFn: async ({ id, action }: { id: string; action: 'sync' | 'abort' }) => {

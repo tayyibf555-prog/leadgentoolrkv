@@ -119,12 +119,6 @@ export function PlanCard({
   const segmentId = result?.segment_id
   const icp = input.icp ?? {}
 
-  const batch = result?.sources ?? input.sources ?? []
-  const contactCount = batch.reduce(
-    (sum, row) => sum + (Number(row.expected_leads) || 0),
-    0,
-  )
-
   const chips = ICP_GROUPS.flatMap(({ key, label }) => {
     const values = icp[key]
     if (!Array.isArray(values) || values.length === 0) return []
@@ -188,12 +182,6 @@ export function PlanCard({
       ) : null}
 
       <div className="border-t bg-muted/30 px-4 py-2.5">
-        {contactCount > 0 ? (
-          <p className="mb-2 text-[11.5px] text-muted-foreground">
-            ≈{contactCount} contacts in this batch
-          </p>
-        ) : null}
-
         {isSuperseded ? (
           <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
             Superseded
