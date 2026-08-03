@@ -35,7 +35,18 @@ export function newDemoSegmentId(): string {
   return `demo-${Math.random().toString(36).slice(2, 10)}`
 }
 
+/**
+ * Records an approval for a `demo-` id only.
+ *
+ * A real segment's approval lives in `segments.status` and nowhere else. If a
+ * real id were recorded here too, a later database failure could be papered
+ * over by this process-local memory — turning a hard "cannot verify" into a
+ * false "approved", which is exactly the direction a spend gate must never
+ * fail. Non-demo ids are ignored rather than rejected: the caller has already
+ * done the durable write that matters.
+ */
 export function recordDemoApproval(segmentId: string, stage: RunMode): void {
+  if (!isDemoSegmentId(segmentId)) return
   approvals.set(segmentId, { stage, approvedAt: new Date().toISOString() })
 }
 

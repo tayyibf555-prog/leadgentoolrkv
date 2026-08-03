@@ -23,13 +23,17 @@ import 'server-only'
 import type Anthropic from '@anthropic-ai/sdk'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
+import { startActorRun } from '@/lib/apify'
+import { isAuthBypassed } from '@/lib/auth/bypass'
 import {
+  chargeCapUsd,
   estimateCost,
   estimateRunCost,
   getActorId,
   isPricedSource,
   type PricedSource,
 } from '@/lib/pricing'
+import { createAdminClient } from '@/lib/supabase/admin'
 import type { Database } from '@/types/db'
 import type { RunMode } from '@/types/domain'
 
@@ -349,7 +353,7 @@ function usd(value: number): number {
 
 function logDbFailure(operation: string, error: unknown): void {
   console.warn(
-    `[tools] ${operation} could not be persisted; continuing in memory.`,
+    `[tools] ${operation} failed.`,
     error instanceof Error ? error.message : error,
   )
 }
@@ -448,11 +452,124 @@ function executeEstimateCost(input: {
   }
 }
 
-const APPROVED_STATUSES: Record<RunMode, string[]> = {
-  test: ['test_approved', 'test_running', 'test_done'],
-  full: ['full_approved', 'full_running'],
+/**
+ * The exact status that authorises a start, per stage.
+ *
+ * Deliberately one value each. Including `test_running` / `test_done` here
+ * would make an approval reusable: the model could call `start_run` twice and
+ * bill the same approval twice. The transition below consumes it.
+ */
+const APPROVED_STATUS: Record<RunMode, string> = {
+  test: 'test_approved',
+  full: 'full_approved',
 }
 
+const RUNNING_STATUS: Record<RunMode, string> = {
+  test: 'test_running',
+  full: 'full_running',
+}
+
+/** Used only when `app_settings` is unreadable — never to relax a stored cap. */
+const FALLBACK_CAPS = {
+  perRunCapUsd: 25,
+  monthlyCapUsd: 100,
+  testSize: TEST_LEAD_CAP,
+}
+
+/** Wired end to end today. Everything else is planned but must not be started. */
+const STARTABLE_SOURCES = new Set<string>(['leads_finder'])
+
+function startOfMonthIso(): string {
+  const now = new Date()
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
+  ).toISOString()
+}
+
+/**
+ * Apify can only call back to a public host. On localhost the webhook would
+ * silently never arrive, so it is omitted and the sync route's polling covers
+ * dev — the same rule the dev run route follows.
+ */
+function publicWebhookUrl(): string | undefined {
+  const base = process.env.NEXT_PUBLIC_APP_URL
+  const secret = process.env.APIFY_WEBHOOK_SECRET
+  if (!base || !secret) return undefined
+  if (/localhost|127\.0\.0\.1|\[::1\]/.test(base)) return undefined
+  return `${base.replace(/\/$/, '')}/api/webhooks/apify?token=${encodeURIComponent(secret)}`
+}
+
+/**
+ * Writes run rows under RLS as the signed-in user. With the login wall off
+ * there is no session, so the service-role client is the only way a run row
+ * can be written at all — and it is reached only under that flag.
+ */
+function writeClient(ctx: ToolContext): SupabaseClient<Database> | null {
+  if (isAuthBypassed()) {
+    try {
+      return createAdminClient()
+    } catch {
+      // No service-role key configured; fall through to the session client.
+    }
+  }
+  return ctx.supabase
+}
+
+/**
+ * Translate the planned targeting into the actor's own field names.
+ *
+ * `fetch_count` is set by the caller from the server-capped lead count and is
+ * never taken from the model: it is the single field that decides how much a
+ * run costs.
+ */
+export function buildLeadsFinderInput(
+  planned: Record<string, unknown>,
+  fetchCount: number,
+): Record<string, unknown> {
+  const list = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((entry) => typeof entry === 'string') : []
+
+  const input: Record<string, unknown> = {
+    fetch_count: fetchCount,
+    email_status: list(planned.email_status).length
+      ? list(planned.email_status)
+      : ['validated'],
+  }
+
+  const titles = list(planned.titles)
+  const keywords = list(planned.keywords)
+  const location = list(planned.contact_location)
+  const seniority = list(planned.seniority_level)
+  const industry = list(planned.company_industry)
+  const size = list(planned.size)
+  const revenue = list(planned.revenue)
+  const funding = list(planned.funding)
+
+  if (titles.length) input.contact_job_title = titles
+  if (keywords.length) input.company_keywords = keywords
+  if (location.length) input.contact_location = location
+  if (seniority.length) input.seniority_level = seniority
+  if (industry.length) input.company_industry = industry
+  if (size.length) input.size = size
+  if (revenue.length) input.revenue = revenue
+  if (funding.length) input.funding = funding
+
+  return input
+}
+
+type PlannedSource = { source: string; actor_input: Record<string, unknown>; expected_leads: number }
+
+/**
+ * Start the runs for an approved plan.
+ *
+ * Ordering is load-bearing:
+ *   verify approval -> confirm something is actually startable -> apply budget
+ *   caps -> atomically consume the approval -> start actors.
+ *
+ * The startability check sits before the claim so a plan whose sources are all
+ * unsupported is refused outright rather than consuming its approval and
+ * stranding the segment in a running state with nothing running.
+ */
 async function executeStartRun(
   input: { segment_id: string; mode: RunMode },
   ctx: ToolContext,
@@ -465,42 +582,269 @@ async function executeStartRun(
     message: 'Wait for the user to click Approve on the plan card.',
   }
 
-  // Fail closed. A demo id is only approved if this process saw the approval
-  // route fire — a model-asserted approval never reaches here.
+  // A demo id has no database row, so nothing can be started against it and no
+  // approval can be verified beyond this process's own ledger.
   if (isDemoSegmentId(segmentId)) {
     const approval = getDemoApproval(segmentId)
     if (!approval || approval.stage !== mode) return notApproved
-  } else if (ctx.supabase) {
-    try {
-      const { data, error } = await ctx.supabase
-        .from('segments')
-        .select('status')
-        .eq('id', segmentId)
-        .maybeSingle()
-
-      if (error) throw error
-      if (!data || !APPROVED_STATUSES[mode].includes(data.status)) {
-        return notApproved
-      }
-    } catch (error) {
-      logDbFailure('start_run status check', error)
-      const approval = getDemoApproval(segmentId)
-      if (!approval || approval.stage !== mode) return notApproved
+    return {
+      error: 'RUNS_UNAVAILABLE',
+      message:
+        'This plan was never saved, so it cannot be started. Propose it again and approve the new card.',
+      segment_id: segmentId,
+      mode,
     }
-  } else {
-    const approval = getDemoApproval(segmentId)
-    if (!approval || approval.stage !== mode) return notApproved
   }
 
-  // Approved — but this build has no wired execution path. Say so plainly
-  // rather than inventing a run id the user could act on.
+  if (!ctx.supabase) return notApproved
+
+  // Any failure reading approval state is a DENY. Falling back to the
+  // in-memory ledger here would let a transient database error downgrade the
+  // gate to a process-local record that never proves a real approval.
+  type SegmentRow = { status: string; source_plans: unknown }
+  let segment: SegmentRow | null = null
+  try {
+    const { data, error } = await ctx.supabase
+      .from('segments')
+      .select('status, source_plans')
+      .eq('id', segmentId)
+      .maybeSingle()
+    if (error) throw error
+    segment = data as SegmentRow | null
+  } catch (error) {
+    logDbFailure('start_run status check', error)
+    return {
+      error: 'APPROVAL_UNVERIFIABLE',
+      message:
+        'Could not confirm this plan was approved, so nothing was started. Try again in a moment.',
+    }
+  }
+
+  if (!segment || segment.status !== APPROVED_STATUS[mode]) return notApproved
+
+  const plans = (segment.source_plans ?? {}) as { sources?: PlannedSource[] }
+  const planned = Array.isArray(plans.sources) ? plans.sources : []
+
+  const startable = planned.filter(
+    (entry) => STARTABLE_SOURCES.has(entry.source) && isPricedSource(entry.source),
+  )
+  const deferred = planned.filter((entry) => !STARTABLE_SOURCES.has(entry.source))
+
+  if (startable.length === 0) {
+    return {
+      error: 'NO_STARTABLE_SOURCES',
+      message:
+        'Nothing in this plan can run yet, so it was left approved and untouched. Propose a plan that finds people by title, company size and location instead.',
+      deferred: deferred.map((entry) => entry.source),
+    }
+  }
+
+  // --- budget caps -------------------------------------------------------
+  let caps = { ...FALLBACK_CAPS }
+  try {
+    // supabase-js reports failures on `error` rather than throwing. Reading
+    // only `data` would silently fall back to the built-in caps, which can be
+    // *looser* than the ones actually configured — so the error is explicit.
+    const { data, error } = await ctx.supabase
+      .from('app_settings')
+      .select('per_run_cap_usd, monthly_budget_cap_usd, default_test_size')
+      .eq('id', 1)
+      .maybeSingle()
+    if (error) throw error
+    if (data) {
+      caps = {
+        perRunCapUsd: Number(data.per_run_cap_usd ?? FALLBACK_CAPS.perRunCapUsd),
+        monthlyCapUsd: Number(
+          data.monthly_budget_cap_usd ?? FALLBACK_CAPS.monthlyCapUsd,
+        ),
+        testSize: Number(data.default_test_size ?? FALLBACK_CAPS.testSize),
+      }
+    }
+  } catch (error) {
+    logDbFailure('start_run settings read', error)
+    return {
+      error: 'BUDGET_UNVERIFIABLE',
+      message:
+        'Could not check the spending limits, so nothing was started. Try again in a moment.',
+    }
+  }
+
+  // Clamp the test stage to the configured batch size, scaled across sources
+  // so one source cannot consume the whole allowance.
+  const requested = startable.map((entry) =>
+    Math.max(1, Math.floor(Number(entry.expected_leads) || 0)),
+  )
+  const requestedTotal = requested.reduce((sum, count) => sum + count, 0)
+  const allowance = mode === 'test' ? Math.max(1, caps.testSize) : requestedTotal
+  const scale = requestedTotal > allowance ? allowance / requestedTotal : 1
+
+  const jobs = startable.map((entry, index) => {
+    const leadCount = Math.max(1, Math.floor(requested[index] * scale))
+    const source = entry.source as PricedSource
+    return {
+      source,
+      actorId: getActorId(source),
+      leadCount,
+      costEstimated: estimateRunCost(source, leadCount),
+      actorInput: buildLeadsFinderInput(entry.actor_input ?? {}, leadCount),
+    }
+  })
+
+  const estimate = estimateCost(
+    jobs.map((job) => ({ source: job.source, leadCount: job.leadCount })),
+  )
+
+  if (estimate.total > caps.perRunCapUsd) {
+    return {
+      error: 'OVER_PER_RUN_CAP',
+      message:
+        'This batch is larger than the per-run limit set in Settings, so nothing was started. Ask for a smaller batch.',
+    }
+  }
+
+  try {
+    // Same trap: an ignored `error` here reads as "nothing spent this month"
+    // and waves the request straight past the monthly cap.
+    const { data: monthRuns, error: spendError } = await ctx.supabase
+      .from('runs')
+      .select('cost_actual, cost_estimated')
+      .gte('created_at', startOfMonthIso())
+
+    if (spendError) throw spendError
+
+    const spent = (monthRuns ?? []).reduce(
+      (sum, row) =>
+        sum + Number(row.cost_actual ?? row.cost_estimated ?? 0),
+      0,
+    )
+
+    if (spent + estimate.total > caps.monthlyCapUsd) {
+      return {
+        error: 'OVER_MONTHLY_CAP',
+        message:
+          'This would go past the monthly limit set in Settings, so nothing was started.',
+      }
+    }
+  } catch (error) {
+    // Unknown month-to-date spend means the cap cannot be honoured. Refuse.
+    logDbFailure('start_run monthly spend', error)
+    return {
+      error: 'BUDGET_UNVERIFIABLE',
+      message:
+        'Could not check the spending limit, so nothing was started. Try again in a moment.',
+    }
+  }
+
+  // --- consume the approval ---------------------------------------------
+  // Conditional on the approved status, so two concurrent calls cannot both
+  // win: the loser updates zero rows and is refused.
+  try {
+    const { data: claimed, error } = await ctx.supabase
+      .from('segments')
+      .update({ status: RUNNING_STATUS[mode] })
+      .eq('id', segmentId)
+      .eq('status', APPROVED_STATUS[mode])
+      .select('id')
+
+    if (error) throw error
+    if (!claimed || claimed.length === 0) return notApproved
+  } catch (error) {
+    logDbFailure('start_run claim', error)
+    return {
+      error: 'APPROVAL_UNVERIFIABLE',
+      message: 'Could not lock this plan for starting, so nothing was started.',
+    }
+  }
+
+  // --- start the actors --------------------------------------------------
+  const db = writeClient(ctx)
+  const webhookUrl = publicWebhookUrl()
+  const started: { source: string; run_id: string; leads: number }[] = []
+  const failed: { source: string; reason: string }[] = []
+
+  for (const job of jobs) {
+    let runRowId: string | null = null
+    try {
+      const { data: row, error } = await (db ?? ctx.supabase)
+        .from('runs')
+        .insert({
+          segment_id: segmentId,
+          kind: 'scrape',
+          source: job.source,
+          actor_id: job.actorId,
+          mode,
+          input: job.actorInput as never,
+          status: 'starting',
+          cost_estimated: job.costEstimated,
+        })
+        .select('id')
+        .single()
+
+      if (error) throw error
+      runRowId = row?.id ?? null
+
+      const apifyRun = await startActorRun(job.actorId, job.actorInput, {
+        webhookUrl,
+        // Ceiling derived from the approved estimate, not from anything the
+        // model supplied. 25% headroom so a run returning a few extra items
+        // is not cut off mid-flight.
+        maxTotalChargeUsd: chargeCapUsd(job.source, job.leadCount, {
+          headroom: 1.25,
+        }),
+        maxItems: job.leadCount,
+      })
+
+      if (runRowId) {
+        await (db ?? ctx.supabase)
+          .from('runs')
+          .update({
+            apify_run_id: apifyRun.id,
+            apify_dataset_id: apifyRun.defaultDatasetId,
+            status: 'running',
+            started_at: apifyRun.startedAt ?? new Date().toISOString(),
+          })
+          .eq('id', runRowId)
+      }
+
+      started.push({ source: job.source, run_id: runRowId ?? apifyRun.id, leads: job.leadCount })
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      console.error(`[tools] start_run ${job.source} failed`, reason)
+      failed.push({ source: job.source, reason })
+      if (runRowId && db) {
+        await db
+          .from('runs')
+          .update({ status: 'failed', error: reason })
+          .eq('id', runRowId)
+          .then(undefined, () => undefined)
+      }
+    }
+  }
+
+  if (started.length === 0) {
+    return {
+      error: 'START_FAILED',
+      message:
+        'Nothing started — every part of this plan failed to launch. Say so plainly and offer to try again.',
+      failed,
+    }
+  }
+
   return {
-    error: 'RUNS_UNAVAILABLE',
-    message:
-      'Run execution not wired in this environment yet — report the plan is approved and execution will follow.',
+    status: 'RUNNING',
     segment_id: segmentId,
     mode,
-    cap_applied: mode === 'test' ? TEST_LEAD_CAP : null,
+    started,
+    total_leads: started.reduce((sum, entry) => sum + entry.leads, 0),
+    ...(failed.length ? { partial_failures: failed } : {}),
+    ...(deferred.length
+      ? {
+          deferred: deferred.map((entry) => ({
+            source: entry.source,
+            note: 'Not available yet — nothing was started for this part.',
+          })),
+        }
+      : {}),
   }
 }
 
