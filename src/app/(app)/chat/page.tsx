@@ -17,10 +17,7 @@ export const metadata: Metadata = {
 export default function ChatPage() {
   return (
     <>
-      <PageHeader
-        title="Chat"
-        description="Describe the leads you want; approve the plan before anything is spent."
-      />
+      <PageHeader title="Chat" />
       <ChatView />
     </>
   )

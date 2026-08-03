@@ -106,10 +106,6 @@ export const Composer = forwardRef<
             </Button>
           )}
         </div>
-
-        <p className="mt-1.5 px-1 text-[11px] text-muted-foreground">
-          The co-pilot proposes; nothing is spent until you approve a plan.
-        </p>
       </div>
     </div>
   )
