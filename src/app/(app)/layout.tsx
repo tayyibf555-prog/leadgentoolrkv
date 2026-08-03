@@ -3,6 +3,8 @@ import { RadarIcon } from 'lucide-react'
 
 import { SidebarNav } from '@/components/shell/sidebar-nav'
 import { SignOutButton } from '@/components/shell/sign-out-button'
+import { Badge } from '@/components/ui/badge'
+import { isAuthBypassed } from '@/lib/auth/bypass'
 import { createClient } from '@/lib/supabase/server'
 
 export default async function AppLayout({
@@ -19,23 +21,27 @@ export default async function AppLayout({
     data: { user },
   } = await supabase.auth.getUser()
 
-  if (!user) redirect('/login')
+  const bypassed = isAuthBypassed()
 
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('full_name, role')
-    .eq('id', user.id)
-    .maybeSingle()
+  if (!user && !bypassed) redirect('/login')
+
+  // Bypassed and signed out means there is no id to look a profile up by.
+  const { data: profile } = user
+    ? await supabase
+        .from('profiles')
+        .select('full_name, role')
+        .eq('id', user.id)
+        .maybeSingle()
+    : { data: null }
 
   // The email is always on screen: as the secondary line when we know the
-  // person's name, and as the primary line when we don't.
+  // person's name, and as the primary line when we don't. With no session it is
+  // a stand-in dev identity, treated as a builder.
   const fullName = profile?.full_name?.trim() || null
-  const primaryLine = fullName ?? user.email
-  const secondaryLine = fullName
-    ? user.email
-    : profile?.role === 'builder'
-      ? 'Builder'
-      : 'Client'
+  const email = user?.email ?? 'dev@local'
+  const role = user ? profile?.role : 'builder'
+  const primaryLine = fullName ?? email
+  const secondaryLine = fullName ? email : role === 'builder' ? 'Builder' : 'Client'
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -55,6 +61,16 @@ export default async function AppLayout({
         <SidebarNav />
 
         <div className="shrink-0 border-t p-2">
+          {bypassed ? (
+            <Badge
+              variant="outline"
+              className="mb-1 w-full justify-start font-normal text-[11px] text-muted-foreground"
+              title="DISABLE_AUTH=true — the login wall is off in this dev build"
+            >
+              Auth off (dev)
+            </Badge>
+          ) : null}
+
           <div className="flex items-center gap-1.5 rounded-md px-1.5 py-1">
             <div className="min-w-0 flex-1">
               <p className="truncate text-xs font-medium" title={primaryLine}>

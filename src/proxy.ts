@@ -17,6 +17,8 @@
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { isAuthBypassed } from '@/lib/auth/bypass'
+
 /**
  * Machine-to-machine endpoints. Apify posts here with its own shared-secret
  * token and internal ingestion continuation calls carry INTERNAL_API_SECRET, so
@@ -30,6 +32,22 @@ const LOGIN_PATH = '/login'
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl
+
+  // Dev-only escape hatch (see src/lib/auth/bypass.ts). Skips every auth check
+  // and redirect below, and skips session handling entirely — the request goes
+  // through with its headers untouched. Inert in a production build.
+  if (isAuthBypassed()) {
+    // Nothing to sign into while the wall is down, so the login page is a
+    // dead end. Send it home instead.
+    if (pathname === LOGIN_PATH) {
+      const homeUrl = request.nextUrl.clone()
+      homeUrl.pathname = '/'
+      homeUrl.search = ''
+      return NextResponse.redirect(homeUrl)
+    }
+
+    return NextResponse.next()
+  }
 
   if (UNAUTHENTICATED_API_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
     return NextResponse.next()
