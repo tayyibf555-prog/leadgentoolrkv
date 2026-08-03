@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import { ActivityIcon, BadgeCheckIcon, UsersIcon, WalletIcon } from 'lucide-react'
+import { ActivityIcon, BadgeCheckIcon, UsersIcon } from 'lucide-react'
 
 import { Card, CardContent } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -8,10 +8,6 @@ import type { DashboardStatsShape } from '@/lib/demo-data'
 
 /** Fixed locale so the server render and the client render agree on separators. */
 const NUMBER = new Intl.NumberFormat('en-GB')
-
-function money(value: number): string {
-  return `$${value.toFixed(2)}`
-}
 
 function Kpi({
   icon: Icon,
@@ -56,7 +52,7 @@ function Kpi({
   )
 }
 
-/** The four headline numbers. `stats` is undefined until the query resolves. */
+/** The headline numbers. `stats` is undefined until the query resolves. */
 export function KpiCards({
   stats,
   isPending,
@@ -67,7 +63,7 @@ export function KpiCards({
   const pct = stats ? Math.min(100, Math.max(0, stats.verified_pct)) : 0
 
   return (
-    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <div className="grid gap-3 sm:grid-cols-3">
       <Kpi
         icon={UsersIcon}
         label="Total leads"
@@ -108,13 +104,6 @@ export function KpiCards({
         }
       />
 
-      <Kpi
-        icon={WalletIcon}
-        label="Apify spend (MTD)"
-        isPending={isPending}
-        value={stats ? money(stats.mtd_spend) : '—'}
-        hint={stats ? 'Actual + estimated, this month' : undefined}
-      />
     </div>
   )
 }

@@ -12,7 +12,7 @@ export default function DashboardPage() {
     <>
       <PageHeader
         title="Dashboard"
-        description="Lead totals, verification rate, active runs and spend."
+        description="Lead totals, verification rate and active runs."
       />
       <DashboardContent />
     </>
