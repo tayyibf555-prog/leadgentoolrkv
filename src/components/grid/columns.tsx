@@ -95,6 +95,33 @@ export const LEAD_COLUMNS: ColumnDef<LeadRow>[] = [
     ),
   },
   {
+    id: 'linkedin',
+    accessorFn: (row) => row.linkedin_slug ?? row.linkedin_url ?? '',
+    header: 'LinkedIn',
+    size: 150,
+    minSize: 100,
+    cell: ({ row }) => {
+      const url = row.original.linkedin_url
+      if (!url) return <span className="text-muted-foreground">—</span>
+      const label =
+        row.original.linkedin_slug
+          ? `in/${row.original.linkedin_slug}`
+          : url.replace(/^https?:\/\/(www\.)?/, '')
+      return (
+        <a
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => e.stopPropagation()}
+          title={url}
+          className="block truncate font-mono text-[12px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+        >
+          {label}
+        </a>
+      )
+    },
+  },
+  {
     id: 'verification',
     accessorFn: (row) => VERIFICATION_RANK[row.verification_status] ?? 0,
     header: 'Verification',
