@@ -1,7 +1,6 @@
 import type { Metadata } from 'next'
-import { LayoutDashboardIcon } from 'lucide-react'
 
-import { EmptyState } from '@/components/shell/empty-state'
+import { DashboardContent } from '@/components/dashboard/dashboard-content'
 import { PageHeader } from '@/components/shell/page-header'
 
 export const metadata: Metadata = {
@@ -15,11 +14,7 @@ export default function DashboardPage() {
         title="Dashboard"
         description="Lead totals, verification rate, active runs and spend."
       />
-      <EmptyState
-        icon={LayoutDashboardIcon}
-        title="Nothing to report yet"
-        description="KPI cards and the activity feed arrive in a later phase, once runs start producing leads."
-      />
+      <DashboardContent />
     </>
   )
 }
