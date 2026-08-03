@@ -46,10 +46,10 @@ const STARTERS = [
 ]
 
 const TOOL_STATUS: Record<string, string> = {
-  propose_search_plan: 'Drafting search plan…',
-  estimate_cost: 'Pricing the sources…',
-  start_run: 'Checking the approval gate…',
-  get_run_status: 'Checking run status…',
+  propose_search_plan: 'Putting a plan together…',
+  estimate_cost: 'Sizing the batch…',
+  start_run: 'Getting started…',
+  get_run_status: 'Checking progress…',
 }
 
 let messageCounter = 0
@@ -65,6 +65,7 @@ export function ChatView() {
   const [activeTool, setActiveTool] = useState<string | null>(null)
   const [isStreaming, setIsStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
   const historyRef = useRef<ApiMessage[]>([])
   // Tool results for the iteration currently in flight. The API requires that
@@ -74,6 +75,8 @@ export function ChatView() {
   // flushed as one message rather than appended as they arrive.
   const pendingToolResultsRef = useRef<ContentBlock[]>([])
   const abortRef = useRef<AbortController | null>(null)
+  /** Mirrors `isStreaming` for synchronous reads inside callbacks. */
+  const isStreamingRef = useRef(false)
   const composerRef = useRef<ComposerHandle>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const pinnedToBottomRef = useRef(true)
@@ -108,8 +111,10 @@ export function ChatView() {
   const runTurn = useCallback(async () => {
     const controller = new AbortController()
     abortRef.current = controller
+    isStreamingRef.current = true
     setIsStreaming(true)
     setError(null)
+    setNotice(null)
 
     try {
       const response = await fetch('/api/chat', {
@@ -193,6 +198,12 @@ export function ChatView() {
               break
             }
 
+            case 'truncated':
+              setNotice(
+                String(event.message ?? 'Response was cut short — ask me to continue.'),
+              )
+              break
+
             case 'error':
               // Raw API errors are diagnostics, not conversation. The user gets
               // one calm line; the payload goes to the console.
@@ -214,16 +225,28 @@ export function ChatView() {
       // A turn that ended mid-tool-round would otherwise leave the assistant's
       // tool_use blocks unanswered and poison the next request.
       flushPendingToolResults()
+      isStreamingRef.current = false
       setIsStreaming(false)
       setActiveTool(null)
       setStreamingText('')
       abortRef.current = null
+      // Hand the caret back so a follow-up can be typed immediately.
+      composerRef.current?.focus()
     }
   }, [flushPendingToolResults])
 
   const send = useCallback(
     (text: string) => {
+      // A turn already in flight owns abortRef and the pending buffer; starting
+      // a second one orphans the live stream. The composer and the plan card
+      // both disable while streaming, so this is the last line of defence.
+      if (isStreamingRef.current) return
+
       pinnedToBottomRef.current = true
+      // Close any open tool round *before* this turn is appended. Otherwise the
+      // new user message jumps ahead of buffered tool_results and the model
+      // reads a backfilled placeholder instead of the real segment id.
+      flushPendingToolResults()
       historyRef.current = [
         ...historyRef.current,
         { role: 'user', content: [{ type: 'text', text }] },
@@ -234,7 +257,7 @@ export function ChatView() {
       ])
       void runTurn()
     },
-    [runTurn],
+    [runTurn, flushPendingToolResults],
   )
 
   const handleApprove = useCallback(
@@ -322,6 +345,7 @@ export function ChatView() {
                     toolResults={toolResults}
                     onApprove={handleApprove}
                     onRequestChanges={focusComposer}
+                    isStreaming={isStreaming}
                   />
                 ),
               )}
@@ -344,6 +368,12 @@ export function ChatView() {
                 <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground">
                   <span className="size-1.5 animate-pulse rounded-full bg-foreground/40" />
                   Thinking…
+                </div>
+              ) : null}
+
+              {notice ? (
+                <div className="rounded-lg border bg-muted/50 px-3 py-2 text-[12.5px] text-muted-foreground">
+                  {notice}
                 </div>
               ) : null}
 
@@ -395,11 +425,13 @@ function AssistantTurn({
   toolResults,
   onApprove,
   onRequestChanges,
+  isStreaming,
 }: {
   blocks: ContentBlock[]
   toolResults: Record<string, PlanResult>
   onApprove: (segmentId: string, stage: string) => Promise<void>
   onRequestChanges: () => void
+  isStreaming: boolean
 }) {
   return (
     <div className={cn('space-y-1')}>
@@ -416,6 +448,7 @@ function AssistantTurn({
               result={toolResults[String(block.id)]}
               onApprove={onApprove}
               onRequestChanges={onRequestChanges}
+              isStreaming={isStreaming}
             />
           )
         }

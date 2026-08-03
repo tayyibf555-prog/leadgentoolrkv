@@ -66,11 +66,14 @@ export function PlanCard({
   result,
   onApprove,
   onRequestChanges,
+  isStreaming = false,
 }: {
   input: PlanInput
   result?: PlanResult
   onApprove: (segmentId: string, stage: string) => Promise<void>
   onRequestChanges: () => void
+  /** A turn in flight owns the request; approving into it orphans the stream. */
+  isStreaming?: boolean
 }) {
   const [state, setState] = useState<'idle' | 'approving' | 'approved'>('idle')
 
@@ -91,7 +94,7 @@ export function PlanCard({
   })
 
   async function handleApprove() {
-    if (!segmentId || state !== 'idle') return
+    if (!segmentId || state !== 'idle' || isStreaming) return
     setState('approving')
     try {
       await onApprove(segmentId, stage)
@@ -152,7 +155,7 @@ export function PlanCard({
           <Button
             size="sm"
             onClick={handleApprove}
-            disabled={!segmentId || state !== 'idle'}
+            disabled={!segmentId || state !== 'idle' || isStreaming}
           >
             {state === 'approved' ? (
               <>
@@ -172,7 +175,7 @@ export function PlanCard({
             size="sm"
             variant="ghost"
             onClick={onRequestChanges}
-            disabled={state !== 'idle'}
+            disabled={state !== 'idle' || isStreaming}
           >
             Ask for changes
           </Button>

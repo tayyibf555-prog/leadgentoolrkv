@@ -24,7 +24,12 @@ export const CHAT_MODEL = 'claude-opus-5'
  * - Depth is controlled with `output_config.effort` instead. 'medium' keeps the
  *   demo snappy; raise it if plan quality matters more than latency.
  */
-export const CHAT_MAX_TOKENS = 16000
+/**
+ * Thinking shares this ceiling on `claude-opus-5`, and the route streams (so
+ * HTTP timeouts are not the constraint). 16k left multi-source plans finishing
+ * mid-sentence on `max_tokens`.
+ */
+export const CHAT_MAX_TOKENS = 32000
 export const CHAT_EFFORT = 'medium' as const
 
 let cached: Anthropic | null = null

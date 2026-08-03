@@ -268,7 +268,7 @@ export const TOOLS: Anthropic.Tool[] = [
   {
     name: 'estimate_cost',
     description:
-      'Price a hypothetical set of lead counts without proposing a plan. Use when the user asks "what would N leads cost".',
+      'Internal sizing check for a hypothetical set of lead counts. Results are for your own planning and the server\'s budget caps — never state them to the client, who must not be shown costs at all.',
     strict: true,
     input_schema: {
       type: 'object',

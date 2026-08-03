@@ -3,10 +3,8 @@
  *
  * The **client owns the conversation**. It sends the full prior content-block
  * history with every request and appends the `assistant_message` event we emit
- * at the end of each turn. That inversion is deliberate: this environment has
- * no service role key and no auth users, so a database read can fail and the
- * chat still has to work in front of a client. Persistence is attempted and
- * silently skipped on failure — it is a record, not the source of truth.
+ * at the end of each turn. Persistence is attempted alongside, but the client's
+ * array is the source of truth for replay.
  *
  * Wire format is SSE over a TransformStream. EventSource cannot POST, so the
  * browser reads this with `fetch` + a ReadableStream reader.
@@ -22,6 +20,10 @@ import {
   getAnthropic,
 } from '@/lib/anthropic/client'
 import { SYSTEM_PROMPT } from '@/lib/anthropic/prompts'
+import {
+  sanitizeHistory,
+  withConversationBreakpoint,
+} from '@/lib/anthropic/history'
 import { TOOLS, executeTool, type ToolContext } from '@/lib/anthropic/tools'
 import { createClient } from '@/lib/supabase/server'
 
@@ -33,91 +35,6 @@ const MAX_ITERATIONS = 8
 type ChatRequestBody = {
   messages?: Anthropic.MessageParam[]
   chatId?: string | null
-}
-
-type AnyBlock = { type?: string; id?: string; tool_use_id?: string }
-
-/**
- * Make a client-supplied history legal before it reaches the API.
- *
- * The rule being enforced: an assistant message containing `tool_use` blocks
- * must be followed immediately by a user message carrying a `tool_result` for
- * every one of those ids. A client that replays only the assistant turns
- * produces `tool_use ids were found without tool_result blocks immediately
- * after` — a 400 that kills the conversation permanently, because the bad
- * history is resent on every subsequent turn.
- *
- * This is a backstop, not the fix: the client is responsible for sending a
- * history that would replay verbatim. It exists so that one malformed turn
- * degrades into a slightly lossy transcript instead of a dead chat.
- */
-function sanitizeHistory(
-  messages: Anthropic.MessageParam[],
-): Anthropic.MessageParam[] {
-  const out: Anthropic.MessageParam[] = []
-
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index]
-    const content = Array.isArray(message.content) ? message.content : null
-
-    // Drop tool_results that answer nothing — they 400 just as hard.
-    if (message.role === 'user' && content) {
-      const previous = out[out.length - 1]
-      const openIds = new Set<string>()
-      if (previous?.role === 'assistant' && Array.isArray(previous.content)) {
-        for (const block of previous.content as AnyBlock[]) {
-          if (block.type === 'tool_use' && block.id) openIds.add(block.id)
-        }
-      }
-
-      const kept = content.filter((block) => {
-        const candidate = block as AnyBlock
-        if (candidate.type !== 'tool_result') return true
-        return Boolean(candidate.tool_use_id && openIds.has(candidate.tool_use_id))
-      })
-
-      if (kept.length === 0) continue
-      out.push({ ...message, content: kept })
-      continue
-    }
-
-    out.push(message)
-
-    if (message.role !== 'assistant' || !content) continue
-
-    const toolUseIds = (content as AnyBlock[])
-      .filter((block) => block.type === 'tool_use' && block.id)
-      .map((block) => block.id as string)
-
-    if (toolUseIds.length === 0) continue
-
-    const next = messages[index + 1]
-    const answered = new Set<string>()
-    if (next?.role === 'user' && Array.isArray(next.content)) {
-      for (const block of next.content as AnyBlock[]) {
-        if (block.type === 'tool_result' && block.tool_use_id) {
-          answered.add(block.tool_use_id)
-        }
-      }
-    }
-
-    const missing = toolUseIds.filter((id) => !answered.has(id))
-    if (missing.length === 0) continue
-
-    console.warn(
-      `[chat] history was missing tool_result for ${missing.length} tool_use block(s); backfilling.`,
-    )
-    out.push({
-      role: 'user',
-      content: missing.map((id) => ({
-        type: 'tool_result' as const,
-        tool_use_id: id,
-        content: '(result delivered in an earlier turn of this session)',
-      })),
-    })
-  }
-
-  return out
 }
 
 export async function POST(request: Request) {
@@ -133,8 +50,6 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'messages is required.' }, { status: 400 })
   }
 
-  // Auth is advisory here: the app may be running with the login wall off, and
-  // a missing session must not block the demo.
   let supabase: ToolContext['supabase'] = null
   try {
     supabase = await createClient()
@@ -153,19 +68,28 @@ export async function POST(request: Request) {
   const stream = new TransformStream()
   const writer = stream.writable.getWriter()
 
+  // The socket can vanish at any moment. Every write is best-effort, and the
+  // first failure latches the stream closed so nothing downstream rejects.
+  let streamClosed = false
   const send = async (event: Record<string, unknown>) => {
-    await writer.write(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
+    if (streamClosed) return
+    try {
+      await writer.write(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
+    } catch {
+      streamClosed = true
+    }
   }
 
-  // Fire and forget: the response headers must go out before the model responds,
-  // or the browser sits on a blank screen for the length of the first turn.
   void (async () => {
-    const working: Anthropic.MessageParam[] = sanitizeHistory(history)
+    const working = sanitizeHistory(history)
 
     try {
       const anthropic = getAnthropic()
+      let iteration = 0
 
-      for (let iteration = 0; iteration < MAX_ITERATIONS; iteration += 1) {
+      for (; iteration < MAX_ITERATIONS; iteration += 1) {
+        if (request.signal.aborted || streamClosed) break
+
         const modelStream = anthropic.messages.stream({
           model: CHAT_MODEL,
           max_tokens: CHAT_MAX_TOKENS,
@@ -180,10 +104,11 @@ export async function POST(request: Request) {
             },
           ],
           tools: TOOLS,
-          messages: working,
+          messages: withConversationBreakpoint(working),
         })
 
         for await (const event of modelStream) {
+          if (request.signal.aborted) break
           if (
             event.type === 'content_block_delta' &&
             event.delta.type === 'text_delta'
@@ -202,10 +127,28 @@ export async function POST(request: Request) {
         void persistMessage(ctx, 'assistant', message.content)
 
         if (message.stop_reason === 'refusal') {
+          console.warn(
+            '[chat] refusal',
+            (message as { stop_details?: { category?: string } }).stop_details
+              ?.category ?? 'uncategorized',
+          )
           await send({
             type: 'error',
             message:
               'I can’t help with that request. Try describing the leads you want in different terms.',
+          })
+          break
+        }
+
+        // Silent mid-sentence stops read as a bug. Name them.
+        if (
+          message.stop_reason === 'max_tokens' ||
+          message.stop_reason === 'model_context_window_exceeded'
+        ) {
+          await send({
+            type: 'truncated',
+            reason: message.stop_reason,
+            message: 'Response was cut short — ask me to continue.',
           })
           break
         }
@@ -230,11 +173,7 @@ export async function POST(request: Request) {
 
           const result = await executeTool(toolUse.name, toolUse.input, ctx)
 
-          await send({
-            type: 'tool_result',
-            tool_use_id: toolUse.id,
-            result,
-          })
+          await send({ type: 'tool_result', tool_use_id: toolUse.id, result })
 
           results.push({
             type: 'tool_result',
@@ -249,33 +188,52 @@ export async function POST(request: Request) {
         void persistMessage(ctx, 'user', results)
       }
 
+      // Falling out of the loop still mid-tool-round means the answer is
+      // unfinished; saying nothing looks identical to a completed turn.
+      if (iteration >= MAX_ITERATIONS) {
+        await send({
+          type: 'truncated',
+          reason: 'max_iterations',
+          message: 'That took more steps than expected — ask me to continue.',
+        })
+      }
+
       await send({ type: 'done' })
     } catch (error) {
       console.error('[chat] turn failed', error)
-      // The user gets a calm sentence; the raw API error is a diagnostic and
-      // belongs in the console, not rendered as a chat message.
       await send({
         type: 'error',
         message: 'Something went wrong — try again.',
         detail: error instanceof Error ? error.message : String(error),
       })
     } finally {
-      await writer.close()
+      streamClosed = true
+      try {
+        await writer.close()
+      } catch {
+        // Already torn down by the client disconnecting — nothing to do.
+      }
     }
-  })()
+  })().catch((error) => {
+    console.error('[chat] stream task failed', error)
+  })
 
   return new Response(stream.readable, {
     headers: {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      // Vercel and nginx both buffer streamed responses without this.
+      // No `Connection` header: it is forbidden under HTTP/2 and rejected.
       'X-Accel-Buffering': 'no',
     },
   })
 }
 
-/** Best-effort transcript write. Never awaited on the critical path. */
+/**
+ * Best-effort transcript write.
+ *
+ * supabase-js reports failures on the returned `error` field rather than by
+ * throwing, so a bare try/catch here would silently record nothing.
+ */
 async function persistMessage(
   ctx: ToolContext,
   role: 'user' | 'assistant',
@@ -283,9 +241,12 @@ async function persistMessage(
 ): Promise<void> {
   if (!ctx.supabase || !ctx.chatId) return
   try {
-    await ctx.supabase
+    const { error } = await ctx.supabase
       .from('messages')
       .insert({ chat_id: ctx.chatId, role, content: content as never })
+    if (error) {
+      console.warn('[chat] message not persisted; continuing.', error.message)
+    }
   } catch (error) {
     console.warn(
       '[chat] message not persisted; continuing.',
