@@ -6,11 +6,10 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { ActivityItem } from '@/components/dashboard/dashboard-data'
 
-/** "38 leads · $0.11" — either half is dropped when the run has not reported it. */
+/** "38 leads" — cost is deliberately absent; this is a client-facing surface. */
 function detailLine(item: ActivityItem): string {
   const parts: string[] = []
   if (typeof item.leads === 'number') parts.push(`${item.leads} leads`)
-  if (typeof item.cost === 'number') parts.push(`$${item.cost.toFixed(2)}`)
   return parts.length > 0 ? parts.join(' · ') : 'No results yet'
 }
 

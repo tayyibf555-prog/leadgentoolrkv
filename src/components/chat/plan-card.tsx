@@ -50,6 +50,32 @@ export type PlanResult = {
   }[]
 }
 
+/**
+ * Chip values arrive as the actor's own vocabulary — `c_suite`, `11-20`. The
+ * labels were already mapped for the client; the values are shown to the same
+ * person and need the same treatment.
+ */
+const VALUE_OVERRIDES: Record<string, string> = {
+  c_suite: 'C-suite',
+  vp: 'VP',
+  ceo: 'CEO',
+  saas: 'SaaS',
+}
+
+function formatChipValue(value: string): string {
+  const trimmed = value.trim()
+  if (!trimmed) return trimmed
+
+  const override = VALUE_OVERRIDES[trimmed.toLowerCase()]
+  if (override) return override
+
+  // Employee bands read as ranges, so they get a proper en dash.
+  if (/^\d+\s*-\s*\d+$/.test(trimmed)) return trimmed.replace(/\s*-\s*/, '–')
+
+  const spaced = trimmed.replace(/_/g, ' ')
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1)
+}
+
 /** Targeting criteria — these read as "who we're looking for", so they stay. */
 const ICP_GROUPS: { key: keyof NonNullable<PlanInput['icp']>; label: string }[] = [
   { key: 'titles', label: 'Titles' },
@@ -152,7 +178,7 @@ export function PlanCard({
                     key={value}
                     className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-foreground/80"
                   >
-                    {value}
+                    {formatChipValue(value)}
                   </span>
                 ))}
               </div>

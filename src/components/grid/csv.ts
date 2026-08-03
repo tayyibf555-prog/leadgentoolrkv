@@ -1,4 +1,5 @@
 import type { LeadRow } from '@/lib/demo-data'
+import { sourceLabel } from '@/components/grid/cells'
 
 /** Column order of the export, matching the grid left-to-right. */
 const COLUMNS: Array<[header: string, get: (lead: LeadRow) => string | number | null]> = [
@@ -15,7 +16,7 @@ const COLUMNS: Array<[header: string, get: (lead: LeadRow) => string | number | 
   ['Location', (l) => l.location],
   ['Industry', (l) => l.industry],
   ['Company size', (l) => l.company_size],
-  ['Source', (l) => l.source],
+  ['Source', (l) => sourceLabel(l.source)],
   ['Verification status', (l) => l.verification_status],
   ['Verification score', (l) => l.verification_score],
   ['Verified at', (l) => l.verified_at],

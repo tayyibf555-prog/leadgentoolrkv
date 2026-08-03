@@ -19,6 +19,7 @@ import {
   Trash2Icon,
   XIcon,
 } from 'lucide-react'
+import Link from 'next/link'
 import { toast } from 'sonner'
 
 import type { LeadRow } from '@/lib/demo-data'
@@ -126,6 +127,13 @@ export function LeadsGrid() {
   const isDemo = data?.isDemo ?? false
 
   /** Everything loaded, minus rows deleted in this session. */
+  const clearFilters = React.useCallback(() => {
+    setSearch('')
+    setVerification('all')
+    setSource('all')
+    setEmailStatus('all')
+  }, [])
+
   const baseRows = React.useMemo(() => {
     const rows = data?.rows ?? []
     return removedIds.size === 0 ? rows : rows.filter((row) => !removedIds.has(row.id))
@@ -370,6 +378,7 @@ export function LeadsGrid() {
             variant="outline"
             size="sm"
             className="h-7 text-[12px]"
+            disabled={(selected.size > 0 ? selectedRows : filteredRows).length === 0}
             onClick={() => handleExport(selected.size > 0 ? selectedRows : filteredRows)}
           >
             <DownloadIcon className="size-3.5" />
@@ -455,8 +464,29 @@ export function LeadsGrid() {
               Loading leads…
             </div>
           ) : rows.length === 0 ? (
-            <div className="sticky left-0 flex h-32 w-[calc(100vw-16rem)] items-center justify-center text-[12px] text-muted-foreground">
-              No leads match these filters.
+            <div className="sticky left-0 flex h-32 w-[calc(100vw-16rem)] items-center justify-center">
+              {baseRows.length === 0 ? (
+                // Nothing has ever landed here — tell them how to change that
+                // rather than implying a filter is hiding something.
+                <div className="flex flex-col items-center gap-2 text-center">
+                  <p className="text-[12px] font-medium">No leads yet</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Approve a search plan in the co-pilot and results will appear here.
+                  </p>
+                  <Button asChild size="sm" className="mt-1">
+                    <Link href="/chat">Open Co-Pilot</Link>
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-2 text-center">
+                  <p className="text-[12px] text-muted-foreground">
+                    No leads match these filters.
+                  </p>
+                  <Button size="sm" variant="outline" onClick={clearFilters}>
+                    Clear filters
+                  </Button>
+                </div>
+              )}
             </div>
           ) : (
             <div style={{ height: rowVirtualizer.getTotalSize() }} className="relative">

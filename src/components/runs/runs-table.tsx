@@ -100,11 +100,6 @@ function relativeTime(iso: string | null): string {
   return '—'
 }
 
-function formatUsd(value: number | null): string {
-  if (value === null || value === undefined) return '—'
-  return `$${value.toFixed(value < 1 ? 3 : 2)}`
-}
-
 function StatusChip({ status }: { status: string }) {
   return (
     <span
@@ -216,7 +211,6 @@ export function RunsTable() {
             <TableHead>Status</TableHead>
             <TableHead className="text-right">Items</TableHead>
             <TableHead className="text-right">New / Merged</TableHead>
-            <TableHead className="text-right">Cost</TableHead>
             <TableHead>Started</TableHead>
             <TableHead className="text-right">Actions</TableHead>
           </TableRow>
@@ -266,21 +260,6 @@ export function RunsTable() {
                     {run.leads_new}
                   </span>
                   <span className="text-muted-foreground"> / {run.leads_merged}</span>
-                </TableCell>
-
-                <TableCell className="text-right tabular-nums">
-                  {run.cost_actual !== null ? (
-                    <span>
-                      {formatUsd(run.cost_actual)}
-                    </span>
-                  ) : (
-                    <span
-                      className="text-muted-foreground"
-                      title="Estimated — the run has not reported actual usage yet"
-                    >
-                      ~{formatUsd(run.cost_estimated)}
-                    </span>
-                  )}
                 </TableCell>
 
                 <TableCell
