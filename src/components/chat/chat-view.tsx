@@ -67,6 +67,12 @@ export function ChatView() {
   const [error, setError] = useState<string | null>(null)
 
   const historyRef = useRef<ApiMessage[]>([])
+  // Tool results for the iteration currently in flight. The API requires that
+  // an assistant message containing `tool_use` blocks is followed *immediately*
+  // by a user message carrying a `tool_result` for every one of those ids, and
+  // all of them in a single user turn — so results are buffered here and
+  // flushed as one message rather than appended as they arrive.
+  const pendingToolResultsRef = useRef<ContentBlock[]>([])
   const abortRef = useRef<AbortController | null>(null)
   const composerRef = useRef<ComposerHandle>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -87,6 +93,16 @@ export function ChatView() {
     const distanceFromBottom =
       node.scrollHeight - node.scrollTop - node.clientHeight
     pinnedToBottomRef.current = distanceFromBottom < 80
+  }, [])
+
+  /** Closes the open tool round, if any, as a single user turn. */
+  const flushPendingToolResults = useCallback(() => {
+    if (pendingToolResultsRef.current.length === 0) return
+    historyRef.current = [
+      ...historyRef.current,
+      { role: 'user', content: pendingToolResultsRef.current },
+    ]
+    pendingToolResultsRef.current = []
   }, [])
 
   const runTurn = useCallback(async () => {
@@ -141,10 +157,19 @@ export function ChatView() {
 
             case 'tool_result': {
               const id = String(event.tool_use_id ?? '')
+              const result = event.result ?? {}
               setToolResults((current) => ({
                 ...current,
-                [id]: (event.result ?? {}) as PlanResult,
+                [id]: result as PlanResult,
               }))
+              // Mirror exactly what the server fed the model this turn, so the
+              // history we replay next round is byte-equivalent to the one that
+              // produced this answer.
+              pendingToolResultsRef.current.push({
+                type: 'tool_result',
+                tool_use_id: id,
+                content: JSON.stringify(result),
+              })
               setActiveTool(null)
               break
             }
@@ -153,6 +178,9 @@ export function ChatView() {
               const blocks = (event.content ?? []) as ContentBlock[]
               // Verbatim into the API history — this is the payload the next
               // request replays. The UI copy is the same array, read-only.
+              // Results from the previous iteration must land *before* this
+              // assistant turn, or the tool_use blocks above them are orphaned.
+              flushPendingToolResults()
               historyRef.current = [
                 ...historyRef.current,
                 { role: 'assistant', content: blocks },
@@ -166,7 +194,10 @@ export function ChatView() {
             }
 
             case 'error':
-              setError(String(event.message ?? 'Something went wrong.'))
+              // Raw API errors are diagnostics, not conversation. The user gets
+              // one calm line; the payload goes to the console.
+              if (event.detail) console.error('[chat]', event.detail)
+              setError(String(event.message ?? 'Something went wrong — try again.'))
               break
 
             default:
@@ -176,17 +207,19 @@ export function ChatView() {
       }
     } catch (caught) {
       if ((caught as Error)?.name !== 'AbortError') {
-        setError(
-          caught instanceof Error ? caught.message : 'The co-pilot hit an error.',
-        )
+        console.error('[chat]', caught)
+        setError('Something went wrong — try again.')
       }
     } finally {
+      // A turn that ended mid-tool-round would otherwise leave the assistant's
+      // tool_use blocks unanswered and poison the next request.
+      flushPendingToolResults()
       setIsStreaming(false)
       setActiveTool(null)
       setStreamingText('')
       abortRef.current = null
     }
-  }, [])
+  }, [flushPendingToolResults])
 
   const send = useCallback(
     (text: string) => {

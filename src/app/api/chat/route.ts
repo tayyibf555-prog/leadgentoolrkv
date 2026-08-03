@@ -35,6 +35,91 @@ type ChatRequestBody = {
   chatId?: string | null
 }
 
+type AnyBlock = { type?: string; id?: string; tool_use_id?: string }
+
+/**
+ * Make a client-supplied history legal before it reaches the API.
+ *
+ * The rule being enforced: an assistant message containing `tool_use` blocks
+ * must be followed immediately by a user message carrying a `tool_result` for
+ * every one of those ids. A client that replays only the assistant turns
+ * produces `tool_use ids were found without tool_result blocks immediately
+ * after` — a 400 that kills the conversation permanently, because the bad
+ * history is resent on every subsequent turn.
+ *
+ * This is a backstop, not the fix: the client is responsible for sending a
+ * history that would replay verbatim. It exists so that one malformed turn
+ * degrades into a slightly lossy transcript instead of a dead chat.
+ */
+function sanitizeHistory(
+  messages: Anthropic.MessageParam[],
+): Anthropic.MessageParam[] {
+  const out: Anthropic.MessageParam[] = []
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
+    const content = Array.isArray(message.content) ? message.content : null
+
+    // Drop tool_results that answer nothing — they 400 just as hard.
+    if (message.role === 'user' && content) {
+      const previous = out[out.length - 1]
+      const openIds = new Set<string>()
+      if (previous?.role === 'assistant' && Array.isArray(previous.content)) {
+        for (const block of previous.content as AnyBlock[]) {
+          if (block.type === 'tool_use' && block.id) openIds.add(block.id)
+        }
+      }
+
+      const kept = content.filter((block) => {
+        const candidate = block as AnyBlock
+        if (candidate.type !== 'tool_result') return true
+        return Boolean(candidate.tool_use_id && openIds.has(candidate.tool_use_id))
+      })
+
+      if (kept.length === 0) continue
+      out.push({ ...message, content: kept })
+      continue
+    }
+
+    out.push(message)
+
+    if (message.role !== 'assistant' || !content) continue
+
+    const toolUseIds = (content as AnyBlock[])
+      .filter((block) => block.type === 'tool_use' && block.id)
+      .map((block) => block.id as string)
+
+    if (toolUseIds.length === 0) continue
+
+    const next = messages[index + 1]
+    const answered = new Set<string>()
+    if (next?.role === 'user' && Array.isArray(next.content)) {
+      for (const block of next.content as AnyBlock[]) {
+        if (block.type === 'tool_result' && block.tool_use_id) {
+          answered.add(block.tool_use_id)
+        }
+      }
+    }
+
+    const missing = toolUseIds.filter((id) => !answered.has(id))
+    if (missing.length === 0) continue
+
+    console.warn(
+      `[chat] history was missing tool_result for ${missing.length} tool_use block(s); backfilling.`,
+    )
+    out.push({
+      role: 'user',
+      content: missing.map((id) => ({
+        type: 'tool_result' as const,
+        tool_use_id: id,
+        content: '(result delivered in an earlier turn of this session)',
+      })),
+    })
+  }
+
+  return out
+}
+
 export async function POST(request: Request) {
   let body: ChatRequestBody
   try {
@@ -75,7 +160,7 @@ export async function POST(request: Request) {
   // Fire and forget: the response headers must go out before the model responds,
   // or the browser sits on a blank screen for the length of the first turn.
   void (async () => {
-    const working: Anthropic.MessageParam[] = [...history]
+    const working: Anthropic.MessageParam[] = sanitizeHistory(history)
 
     try {
       const anthropic = getAnthropic()
@@ -167,10 +252,12 @@ export async function POST(request: Request) {
       await send({ type: 'done' })
     } catch (error) {
       console.error('[chat] turn failed', error)
+      // The user gets a calm sentence; the raw API error is a diagnostic and
+      // belongs in the console, not rendered as a chat message.
       await send({
         type: 'error',
-        message:
-          error instanceof Error ? error.message : 'The co-pilot hit an error.',
+        message: 'Something went wrong — try again.',
+        detail: error instanceof Error ? error.message : String(error),
       })
     } finally {
       await writer.close()
