@@ -45,10 +45,12 @@ export function SidebarNav() {
                 aria-current={isActive ? 'page' : undefined}
                 className={cn(
                   'flex h-7 items-center gap-2 rounded-md px-2 text-[13px] font-medium transition-colors',
-                  'focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
+                  // The sidebar surface is a fixed forest green, so contrast is
+                  // carried by white alpha rather than the neutral theme tokens.
+                  'focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-white/40',
                   isActive
-                    ? 'bg-sidebar-accent text-sidebar-accent-foreground'
-                    : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground',
+                    ? 'bg-white/10 text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]'
+                    : 'text-white/70 hover:bg-white/5 hover:text-white',
                 )}
               >
                 <Icon className="size-3.5 shrink-0" />

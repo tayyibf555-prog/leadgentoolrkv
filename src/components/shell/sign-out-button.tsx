@@ -37,6 +37,9 @@ export function SignOutButton() {
       disabled={isSigningOut}
       aria-label="Sign out"
       title="Sign out"
+      // Ghost's neutral hover (light grey fill, dark text) reads as a hole
+      // punched in the forest-green sidebar, so it is restated in white alpha.
+      className="text-white/70 hover:bg-white/10 hover:text-white focus-visible:border-white/40 focus-visible:ring-white/30 dark:hover:bg-white/10"
     >
       {isSigningOut ? (
         <Loader2Icon className="animate-spin" />

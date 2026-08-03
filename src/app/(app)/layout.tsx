@@ -47,26 +47,29 @@ export default async function AppLayout({
   return (
     <Providers>
       <div className="flex min-h-0 flex-1">
-        <aside className="flex w-56 shrink-0 flex-col border-r bg-sidebar">
-          <div className="flex h-12 shrink-0 items-center gap-2 border-b px-3">
+        {/* Forest-green shell: the surface is a fixed brand colour rather than a
+            theme token, so every child states its own white-alpha tint instead
+            of inheriting the neutral foreground used by the rest of the app. */}
+        <aside className="flex w-56 shrink-0 flex-col border-r border-black/20 bg-[#1d4230] text-white">
+          <div className="flex h-12 shrink-0 items-center gap-2 border-b border-white/10 px-3">
             <div
               aria-hidden
-              className="grid size-6 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground"
+              className="grid size-6 shrink-0 place-items-center rounded-md bg-white/10 text-white ring-1 ring-white/15 ring-inset"
             >
               <RadarIcon className="size-3.5" />
             </div>
-            <span className="truncate text-[13px] font-semibold tracking-tight">
+            <span className="truncate text-[13px] font-semibold tracking-tight text-white">
               Lead Gen Co-Pilot
             </span>
           </div>
 
           <SidebarNav />
 
-          <div className="shrink-0 border-t p-2">
+          <div className="shrink-0 border-t border-white/10 p-2">
             {bypassed ? (
               <Badge
                 variant="outline"
-                className="mb-1 w-full justify-start font-normal text-[11px] text-muted-foreground"
+                className="mb-1 w-full justify-start border-white/25 font-normal text-[11px] text-white/70"
                 title="DISABLE_AUTH=true — the login wall is off in this dev build"
               >
                 Auth off (dev)
@@ -75,11 +78,14 @@ export default async function AppLayout({
 
             <div className="flex items-center gap-1.5 rounded-md px-1.5 py-1">
               <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-medium" title={primaryLine}>
+                <p
+                  className="truncate text-xs font-medium text-white"
+                  title={primaryLine}
+                >
                   {primaryLine}
                 </p>
                 <p
-                  className="truncate text-[11px] text-muted-foreground"
+                  className="truncate text-[11px] text-white/60"
                   title={secondaryLine}
                 >
                   {secondaryLine}
