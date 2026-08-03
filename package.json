@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "seed:users": "tsx scripts/seed-users.ts"
+    "seed:users": "tsx scripts/seed-users.ts",
+    "check": "tsx scripts/check-phase2.ts",
+    "capture:fixture": "tsx scripts/capture-fixture.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.115.0",

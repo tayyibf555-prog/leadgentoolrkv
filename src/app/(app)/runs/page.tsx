@@ -1,7 +1,6 @@
 import type { Metadata } from 'next'
-import { ActivityIcon } from 'lucide-react'
 
-import { EmptyState } from '@/components/shell/empty-state'
+import { RunsTable } from '@/components/runs/runs-table'
 import { PageHeader } from '@/components/shell/page-header'
 
 export const metadata: Metadata = {
@@ -15,11 +14,7 @@ export default function RunsPage() {
         title="Runs"
         description="Scrape and verification runs, with items, cost and status."
       />
-      <EmptyState
-        icon={ActivityIcon}
-        title="No runs yet"
-        description="Coming in a later phase."
-      />
+      <RunsTable />
     </>
   )
 }

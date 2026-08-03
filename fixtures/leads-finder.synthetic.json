@@ -1,0 +1,68 @@
+[
+  {
+    "_case": "apollo-style-complete",
+    "first_name": "Priya",
+    "last_name": "Raman",
+    "name": "Priya Raman",
+    "title": "Founder & CEO",
+    "email": "  Priya.Raman@NorthgateLabs.CO.UK ",
+    "email_status": "validated",
+    "linkedin_url": "https://uk.linkedin.com/in/Priya-Raman-8837/?originalSubdomain=uk",
+    "organization_name": "Northgate Labs",
+    "organization_website_url": "https://www.northgatelabs.co.uk/about?utm_source=x",
+    "estimated_num_employees": 42,
+    "industry": "computer software",
+    "city": "Manchester",
+    "state": "England",
+    "country": "United Kingdom",
+    "phone_numbers": [{ "raw_number": "+44 161 555 0134" }]
+  },
+  {
+    "_case": "camelcase-variant",
+    "firstName": "Tomas",
+    "lastName": "Nowak",
+    "jobTitle": "Chief Executive Officer",
+    "email_address": "tomas@meridiansaas.io",
+    "linkedinUrl": "linkedin.com/in/tomas-nowak",
+    "companyName": "Meridian SaaS",
+    "website": "meridiansaas.io",
+    "size": "11-20",
+    "company_industry": "internet",
+    "location": "Leeds, United Kingdom"
+  },
+  {
+    "_case": "email-only",
+    "email": "ops@brightpathsoftware.com"
+  },
+  {
+    "_case": "linkedin-only",
+    "linkedin_url": "https://www.linkedin.com/in/Dana-Whitfield/"
+  },
+  {
+    "_case": "name-and-domain-only",
+    "full_name": "Alan  Voss",
+    "company_name": "Voss Systems",
+    "company_domain": "http://www.voss-systems.com:8080/team"
+  },
+  {
+    "_case": "junk-values-but-named",
+    "name": "Rosa Delgado",
+    "email": "N/A",
+    "linkedin_url": "-",
+    "company_name": "Delgado Consulting",
+    "company_domain": "not available",
+    "title": "  ",
+    "city": "n/a"
+  },
+  {
+    "_case": "company-page-no-person",
+    "linkedin_url": "https://www.linkedin.com/company/acme-holdings/",
+    "organization_name": "Acme Holdings"
+  },
+  {
+    "_case": "entirely-empty",
+    "email": "",
+    "name": null,
+    "linkedin_url": "unknown"
+  }
+]

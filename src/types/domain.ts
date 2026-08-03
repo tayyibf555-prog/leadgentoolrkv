@@ -7,7 +7,7 @@
  * constraints in `supabase/migrations/0001_core.sql`.
  */
 
-import type { Tables } from './db'
+import type { Tables, TablesInsert } from './db'
 
 // --- enum-ish columns (CHECK constraints in 0001_core.sql) ------------------
 
@@ -82,6 +82,35 @@ export type EmailStatus = 'unknown' | 'valid' | 'invalid' | 'risky' | 'catch_all
 
 /** `verification_results.kind` */
 export type VerificationKind = 'linkedin_identity' | 'email' | 'website'
+
+// --- row aliases ------------------------------------------------------------
+
+/**
+ * What a source mapper produces for one raw dataset item.
+ *
+ * The leads insert minus everything the ingest layer owns: identity columns,
+ * provenance links (`run_id`, `segment_id`) and the whole verification block,
+ * which only the verification pipeline may write. Mappers fill identity,
+ * company, and the three dedupe keys — nothing else.
+ */
+export type CanonicalLeadInsert = Omit<
+  TablesInsert<'leads'>,
+  | 'id'
+  | 'created_at'
+  | 'updated_at'
+  | 'run_id'
+  | 'segment_id'
+  | 'verification_status'
+  | 'verification_score'
+  | 'email_status'
+  | 'website_live'
+  | 'verified_at'
+> & {
+  // Narrowed from the generated `string` and made mandatory: a mapper must
+  // always state what kind of record it produced and where it came from.
+  kind: LeadKind
+  source: SourceKey
+}
 
 // --- row aliases ------------------------------------------------------------
 
