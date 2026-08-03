@@ -19,7 +19,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { apifyStatusToRunStatus, getRun, isTerminalApifyStatus } from '@/lib/apify'
 import { errorMessage, getAdminClient, serviceRoleMissingResponse } from '@/lib/api'
 import { isAuthBypassed } from '@/lib/auth/bypass'
-import { ingestRun } from '@/lib/ingest'
+import { ingestRun, resumeClaimFilter } from '@/lib/ingest'
 import { createClient } from '@/lib/supabase/server'
 
 export const maxDuration = 300
@@ -29,9 +29,6 @@ const TERMINAL_STATUSES = ['ingested', 'failed', 'timed_out', 'aborted']
 
 /** Claimable by this route when Apify reports a terminal run. */
 const CLAIMABLE_STATUSES = ['starting', 'running', 'succeeded']
-
-/** An `ingesting` run is only presumed stuck after this long without an update. */
-const STUCK_INGEST_MS = 5 * 60_000
 
 export async function POST(
   _request: NextRequest,
@@ -68,23 +65,33 @@ export async function POST(
 
   // --- resume a stalled ingestion ------------------------------------------
   if (run.status === 'ingesting' || run.status === 'ingest_failed') {
-    const stalledSince = Date.now() - new Date(run.updated_at).getTime()
-    if (run.status === 'ingesting' && stalledSince < STUCK_INGEST_MS) {
-      return NextResponse.json({ run, changed: false, reason: 'ingest_in_progress' })
-    }
-
     const admin = getAdminClient()
     if (!admin) return serviceRoleMissingResponse()
 
-    const { data: claimed } = await admin
+    // ONE update does the whole takeover. `resumeClaimFilter` is what makes it
+    // exclusive — without it, a healthy in-flight ingestion is "claimed" by
+    // every caller and the dataset gets ingested twice.
+    const { data: claimed, error: claimError } = await admin
       .from('runs')
       .update({ status: 'ingesting' })
       .eq('id', run.id)
       .in('status', ['ingesting', 'ingest_failed'])
+      .or(resumeClaimFilter())
       .select('id')
 
+    if (claimError) {
+      return NextResponse.json(
+        { error: 'claim_failed', detail: claimError.message },
+        { status: 500 },
+      )
+    }
+
     if (!claimed?.length) {
-      return NextResponse.json({ run, changed: false, reason: 'claimed_elsewhere' })
+      return NextResponse.json({
+        run,
+        changed: false,
+        reason: run.status === 'ingesting' ? 'ingest_in_progress' : 'claimed_elsewhere',
+      })
     }
 
     const result = await ingestRun(admin, run.id)

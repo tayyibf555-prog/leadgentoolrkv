@@ -43,10 +43,15 @@ export type ApifyRun = {
 export type ApifyDatasetPage = {
   items: unknown[]
   /**
-   * Total items in the dataset per `x-apify-pagination-total`, falling back to
-   * `offset + items.length` when the header is missing.
+   * `x-apify-pagination-total` — documented as "the total number of items in
+   * the dataset", i.e. the RAW count, unaffected by `clean`/`skipEmpty`.
+   *
+   * **null when the header is absent.** It must never be guessed from
+   * `offset + items.length`: on a full page that equals the cursor's next
+   * position, so a caller would conclude it had reached the end and silently
+   * truncate the dataset. A null total means "page until an empty page".
    */
-  total: number
+  total: number | null
 }
 
 /** Non-2xx from Apify. Carries the body so failures are diagnosable from logs. */
@@ -102,9 +107,22 @@ const REQUEST_TIMEOUT_MS = 60_000
 
 async function request(
   path: string,
-  init: RequestInit & { searchParams?: Record<string, string | undefined> } = {},
+  init: RequestInit & {
+    searchParams?: Record<string, string | undefined>
+    /**
+     * Whether this call is safe to repeat. Defaults to true for GET only.
+     *
+     * Retrying a POST /runs after a timeout or a 502 can start — and bill — a
+     * SECOND actor run whose id we never learn. Apify's REST API exposes no
+     * idempotency key for run creation, so the only safe behaviour is to
+     * surface the error and let the caller decide.
+     */
+    idempotent?: boolean
+  } = {},
 ): Promise<Response> {
-  const { searchParams, ...requestInit } = init
+  const { searchParams, idempotent, ...requestInit } = init
+  const method = requestInit.method ?? 'GET'
+  const canRetry = idempotent ?? method === 'GET'
   const token = getApifyToken()
 
   const url = new URL(`${APIFY_BASE_URL}${path}`)
@@ -131,7 +149,7 @@ async function request(
 
       const body = await response.text().catch(() => '')
 
-      if (RETRYABLE_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS) {
+      if (canRetry && RETRYABLE_STATUSES.has(response.status) && attempt < MAX_ATTEMPTS) {
         await sleep(backoffMs(attempt))
         continue
       }
@@ -141,7 +159,7 @@ async function request(
         // The body carries the actual reason (rental required, quota, bad
         // input). Putting it in the message means a failure is diagnosable
         // straight from a log line.
-        `Apify ${requestInit.method ?? 'GET'} ${path} failed with ${response.status}${
+        `Apify ${method} ${path} failed with ${response.status}${
           trimmed ? `: ${trimmed}` : ''
         }`,
         response.status,
@@ -151,13 +169,14 @@ async function request(
       // A thrown ApifyError is the final answer; only transport faults retry.
       if (isApifyError(error)) throw error
       lastError = error
-      if (attempt >= MAX_ATTEMPTS) break
+      // A timed-out POST may well have been received and acted on.
+      if (!canRetry || attempt >= MAX_ATTEMPTS) break
       await sleep(backoffMs(attempt))
     }
   }
 
   throw new ApifyError(
-    `Apify ${init.method ?? 'GET'} ${path} failed: ${
+    `Apify ${method} ${path} failed: ${
       lastError instanceof Error ? lastError.message : String(lastError)
     }`,
     0,
@@ -175,7 +194,10 @@ function sleep(ms: number): Promise<void> {
 
 async function requestJson<T>(
   path: string,
-  init?: RequestInit & { searchParams?: Record<string, string | undefined> },
+  init?: RequestInit & {
+    searchParams?: Record<string, string | undefined>
+    idempotent?: boolean
+  },
 ): Promise<T> {
   const response = await request(path, init)
   const payload = (await response.json()) as { data?: T }
@@ -204,6 +226,15 @@ export const RUN_TERMINAL_EVENT_TYPES = [
 ] as const
 
 /**
+ * Header carrying the webhook shared secret.
+ *
+ * Apify's webhook docs recommend either a token in the URL or a `headersTemplate`;
+ * the header is preferable because a URL travels through request logs, browser
+ * history and error reports, while a header does not.
+ */
+export const APIFY_WEBHOOK_SECRET_HEADER = 'x-apify-webhook-secret'
+
+/**
  * Starts an actor run and, when `webhookUrl` is given, attaches an ad-hoc
  * webhook for the four terminal events.
  *
@@ -224,6 +255,8 @@ export async function startActorRun(
   input: Record<string, unknown>,
   opts: {
     webhookUrl?: string
+    /** Sent as a request header on the webhook, not in its URL. */
+    webhookSecret?: string
     memoryMbytes?: number
     timeoutSecs?: number
     /** Hard ceiling on what this run may bill (pay-per-event actors). */
@@ -246,6 +279,14 @@ export async function startActorRun(
         {
           eventTypes: RUN_TERMINAL_EVENT_TYPES,
           requestUrl: opts.webhookUrl,
+          ...(opts.webhookSecret
+            ? {
+                // headersTemplate is a JSON-like string, not an object.
+                headersTemplate: JSON.stringify({
+                  [APIFY_WEBHOOK_SECRET_HEADER]: opts.webhookSecret,
+                }),
+              }
+            : {}),
         },
       ]),
     )
@@ -257,6 +298,8 @@ export async function startActorRun(
       method: 'POST',
       body: JSON.stringify(input),
       searchParams,
+      // Never auto-retried: a repeat could start a second billed run.
+      idempotent: false,
     },
   )
 
@@ -278,7 +321,9 @@ export async function getRun(runId: string): Promise<ApifyRun> {
 export async function abortRun(runId: string): Promise<ApifyRun> {
   const raw = await requestJson<Record<string, unknown>>(
     `/actor-runs/${encodeURIComponent(runId)}/abort`,
-    { method: 'POST' },
+    // Safe to repeat: aborting an already-aborted run changes nothing, unlike
+    // starting one.
+    { method: 'POST', idempotent: true },
   )
   return toApifyRun(raw)
 }
@@ -287,10 +332,13 @@ export async function abortRun(runId: string): Promise<ApifyRun> {
  * One page of dataset items.
  *
  * `clean: true` maps to Apify's `clean=1` (skips empty items and hidden `#`
- * fields). Note that it filters *after* offset/limit are applied, so
- * `items.length` can be short of `limit` mid-dataset — callers must advance
- * their cursor by the requested limit, not by `items.length`, or they will
- * re-read rows they have already ingested.
+ * fields). It filters *after* offset/limit are applied, while `total` counts
+ * raw items — so with `clean` on, `items.length`, the cursor and `total` live
+ * in three subtly different spaces and cursor arithmetic cannot be made exact.
+ *
+ * Ingestion therefore pages with `clean: false` and advances its cursor by
+ * `items.length`, which is then exact. Prefer that for anything cursor-based;
+ * `clean: true` is for eyeballing data.
  */
 export async function getDatasetItems(
   datasetId: string,
@@ -317,9 +365,8 @@ export async function getDatasetItems(
 
   const header = response.headers.get('x-apify-pagination-total')
   const parsed = header ? Number.parseInt(header, 10) : Number.NaN
-  const total = Number.isFinite(parsed) ? parsed : offset + items.length
 
-  return { items, total }
+  return { items, total: Number.isFinite(parsed) ? parsed : null }
 }
 
 /** True once Apify will not change this run's status again. */

@@ -58,7 +58,8 @@ function publicWebhookUrl(): string | undefined {
     return undefined
   }
 
-  return `${base.replace(/\/$/, '')}/api/webhooks/apify?token=${encodeURIComponent(secret)}`
+  // No `?token=` — the secret goes in a header via the webhook's headersTemplate.
+  return `${base.replace(/\/$/, '')}/api/webhooks/apify`
 }
 
 export async function POST(request: NextRequest) {
@@ -135,20 +136,59 @@ export async function POST(request: NextRequest) {
   try {
     const apifyRun = await startActorRun(ACTOR_IDS.leads_finder, actorInput, {
       webhookUrl: publicWebhookUrl(),
+      webhookSecret: process.env.APIFY_WEBHOOK_SECRET,
       maxTotalChargeUsd: chargeCapUsd('leads_finder', fetchCount),
     })
 
-    const { data: updated } = await supabase
+    const linkage = {
+      apify_run_id: apifyRun.id,
+      apify_dataset_id: apifyRun.defaultDatasetId,
+      status: 'running',
+      started_at: apifyRun.startedAt ?? new Date().toISOString(),
+    }
+
+    let { data: updated, error: updateError } = await supabase
       .from('runs')
-      .update({
-        apify_run_id: apifyRun.id,
-        apify_dataset_id: apifyRun.defaultDatasetId,
-        status: 'running',
-        started_at: apifyRun.startedAt ?? new Date().toISOString(),
-      })
+      .update(linkage)
       .eq('id', run.id)
       .select('*')
       .single()
+
+    if (updateError) {
+      // The run is live and billing, but our row does not know its id — which
+      // means no webhook match, no sync, and no abort. Try once more before
+      // giving up, then hand the id back so it is never lost silently.
+      console.error(
+        `[dev/start-run] could not link run ${run.id} to Apify run ${apifyRun.id}:`,
+        updateError,
+      )
+
+      const retry = await supabase
+        .from('runs')
+        .update(linkage)
+        .eq('id', run.id)
+        .select('*')
+        .single()
+
+      if (retry.error) {
+        return NextResponse.json(
+          {
+            error: 'run_linkage_failed',
+            detail: retry.error.message,
+            apifyRunId: apifyRun.id,
+            runId: run.id,
+            hint:
+              `The Apify run ${apifyRun.id} IS running and billing, but runs.${run.id} ` +
+              'could not record its id. Abort it in the Apify console, or set ' +
+              'apify_run_id manually so sync can reach it.',
+          },
+          { status: 500 },
+        )
+      }
+
+      updated = retry.data
+      updateError = null
+    }
 
     return NextResponse.json({
       ok: true,

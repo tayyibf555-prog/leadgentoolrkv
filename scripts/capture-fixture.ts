@@ -1,24 +1,28 @@
 /**
  * Capture a real `code_crafter/leads-finder` dataset as a test fixture.
  *
- * THIS SPENDS REAL MONEY. One run of 25 leads costs about $0.07 ($0.02 actor
- * start + 25 x $0.002). It is meant to be run once, ever — the mapper needs to
- * be written against field names the actor actually emits, not guessed ones.
+ * Starting a run SPENDS REAL MONEY (~$0.07 for 25 leads: $0.02 actor start +
+ * 25 x $0.002). It is meant to be run once, ever — the mapper needs to be
+ * written against field names the actor actually emits, not guessed ones.
  *
- *   pnpm tsx scripts/capture-fixture.ts
+ *   pnpm tsx scripts/capture-fixture.ts              # starts a real run
+ *   pnpm tsx scripts/capture-fixture.ts --from-raw   # offline, no network
+ *   pnpm tsx scripts/capture-fixture.ts --dataset ID # re-fetch, no new run
  *
  * Guards against repeat spend:
  *   - refuses to start if fixtures/leads-finder.raw.local.json already exists
  *     (pass --force to override deliberately)
- *   - --dataset <id> re-derives both fixtures from an existing dataset without
- *     starting a run at all. Use this if the script dies after the run finished.
+ *   - --dataset re-derives both fixtures from an existing dataset
+ *   - --from-raw rebuilds the sanitized sample from the local raw file with no
+ *     network access at all, which is how the committed sample is regenerated
+ *     after a sanitization change
  *
  * Writes:
  *   fixtures/leads-finder.raw.local.json  every raw item, gitignored
  *   fixtures/leads-finder.sample.json     3 sanitized items, committed
  */
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import {
@@ -61,77 +65,208 @@ const ACTOR_INPUT = {
 // sanitization
 // ---------------------------------------------------------------------------
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-const PHONE_RE = /^[+()\d][\d\s().-]{6,}$/
-
 /**
- * Keys whose values identify a specific private individual. The committed
- * sample keeps their shape but not their content — this file goes into git, and
- * real people's names, emails, phones and profile URLs do not belong there.
+ * The committed sample must document the actor's output SHAPE while containing
+ * no real identities — it goes into git, and these are real people at real
+ * (often two-person) companies, where a company name plus a job title
+ * re-identifies the individual even if the name is faked.
  *
- * The gitignored raw fixture keeps full fidelity for local mapper work.
+ * Sanitization is therefore **key-driven**, not value-shape-driven. An earlier
+ * value-sniffing version silently corrupted the fixture: `company_name` matched
+ * a `_name$` rule and was overwritten with the person's fake name, and
+ * `company_linkedin_uid` (a numeric id) was rewritten as a phone number. Both
+ * would have baked wrong expectations into the checks.
+ *
+ * Every replacement preserves the original's shape and nullness, so the sample
+ * exercises the mapper exactly as real data does — including item 0, where
+ * company_domain and company_website are both null and the company domain must
+ * fall back to the email's domain.
  */
-const PERSON_NAME_KEYS = /(^|_)(first_?name|last_?name|full_?name|name)$/i
-const PERSON_URL_KEYS = /(linkedin|profile_?url|twitter|facebook|photo|picture|avatar)/i
-
-const FAKE_FIRST = ['Alex', 'Jordan', 'Sam']
-const FAKE_LAST = ['Doe', 'Roe', 'Poe']
-
-function sanitizeValue(key: string, value: unknown, index: number): unknown {
-  if (value === null || value === undefined) return value
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => sanitizeValue(key, entry, index))
-  }
-
-  if (typeof value === 'object') {
-    return sanitizeObject(value as Record<string, unknown>, index)
-  }
-
-  if (typeof value !== 'string') return value
-
-  const first = FAKE_FIRST[index % FAKE_FIRST.length]
-  const last = FAKE_LAST[index % FAKE_LAST.length]
-
-  if (EMAIL_RE.test(value.trim())) {
-    // Indexed so the three sample items stay distinguishable (identical emails
-    // would collapse into one lead under the dedupe key).
-    return `${first.toLowerCase()}.${last.toLowerCase()}${index + 1}@example.com`
-  }
-
-  if (PHONE_RE.test(value.trim()) && /\d{7,}/.test(value.replace(/\D/g, ''))) {
-    return '+10000000000'
-  }
-
-  if (PERSON_NAME_KEYS.test(key)) {
-    if (/first/i.test(key)) return first
-    if (/last/i.test(key)) return last
-    return `${first} ${last}`
-  }
-
-  if (PERSON_URL_KEYS.test(key) && /^https?:\/\//i.test(value)) {
-    if (/linkedin/i.test(value)) {
-      return `https://www.linkedin.com/in/${first.toLowerCase()}-${last.toLowerCase()}-${index + 1}`
-    }
-    return `https://example.com/${first.toLowerCase()}-${last.toLowerCase()}`
-  }
-
-  if (PERSON_URL_KEYS.test(key) && /linkedin/i.test(key)) {
-    return `${first.toLowerCase()}-${last.toLowerCase()}-${index + 1}`
-  }
-
-  return value
+type Persona = {
+  first: string
+  last: string
+  slug: string
+  company: string
+  companySlug: string
+  domain: string
 }
 
-function sanitizeObject(
-  item: Record<string, unknown>,
+const PERSONAS: Persona[] = [
+  {
+    first: 'Alex',
+    last: 'Doe',
+    slug: 'alex-doe-1',
+    company: 'Northwind Talent',
+    companySlug: 'northwind-talent',
+    domain: 'northwind-talent.co.uk',
+  },
+  {
+    first: 'Jordan',
+    last: 'Roe',
+    slug: 'jordan-roe-2',
+    company: 'Brightfold',
+    companySlug: 'brightfold',
+    domain: 'brightfold.ai',
+  },
+  {
+    first: 'Sam',
+    last: 'Poe',
+    slug: 'sam-poe-3',
+    company: 'Cobalt Yard',
+    companySlug: 'cobalt-yard',
+    domain: 'cobaltyard.io',
+  },
+]
+
+function sanitizeItem(
+  raw: Record<string, unknown>,
   index: number,
 ): Record<string, unknown> {
+  const p = PERSONAS[index % PERSONAS.length]
   const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(item)) {
-    out[key] = sanitizeValue(key, value, index)
+
+  /** Preserves nullness: a field that was empty must stay empty. */
+  const keep = <T>(original: unknown, replacement: T): T | null =>
+    original === null || original === undefined || original === '' ? null : replacement
+
+  for (const [key, value] of Object.entries(raw)) {
+    switch (key) {
+      case 'first_name':
+        out[key] = keep(value, p.first)
+        break
+      case 'last_name':
+        out[key] = keep(value, p.last)
+        break
+      case 'full_name':
+        out[key] = keep(value, `${p.first} ${p.last}`)
+        break
+      case 'email':
+      case 'personal_email':
+        out[key] = keep(value, `${p.first}.${p.last}@${p.domain}`.toLowerCase())
+        break
+      case 'mobile_number':
+      case 'company_phone':
+        out[key] = keep(value, '+10000000000')
+        break
+      case 'linkedin':
+        out[key] = keep(value, `https://www.linkedin.com/in/${p.slug}`)
+        break
+      case 'company_name':
+        out[key] = keep(value, p.company)
+        break
+      case 'company_linkedin':
+        // Stays a /company/ URL: the mapper must keep rejecting it as a person key.
+        out[key] = keep(value, `https://www.linkedin.com/company/${p.companySlug}`)
+        break
+      case 'company_linkedin_uid':
+        out[key] = keep(value, `1000000${index}`)
+        break
+      case 'company_website':
+        out[key] = keep(value, `https://www.${p.domain}`)
+        break
+      case 'company_domain':
+        out[key] = keep(value, p.domain)
+        break
+      case 'headline':
+        // Real headlines embed the real company name.
+        out[key] = keep(value, `${raw.job_title ?? 'Founder'} At ${p.company}`)
+        break
+      case 'company_description':
+        out[key] = keep(
+          value,
+          `${p.company} is a synthetic company used in a committed test fixture. This text replaces the real company description.`,
+        )
+        break
+      case 'company_street_address':
+        out[key] = keep(value, '1 Example Street')
+        break
+      case 'company_full_address':
+        out[key] = keep(value, '1 Example Street, London, England EX1 1EX, GB')
+        break
+      case 'company_postal_code':
+        out[key] = keep(value, 'EX1 1EX')
+        break
+      default:
+        // Categorical / structural fields carry no identity: industry,
+        // company_size, city, state, country, founded year, seniority and
+        // functional level, revenue and funding bands, technologies.
+        out[key] = value
+    }
   }
+
   return out
+}
+
+/**
+ * Fails loudly if any real identifier survived into the sample. A silent leak
+ * is the failure mode that matters here, so this is an assertion, not a filter.
+ */
+function assertNoLeakage(
+  sanitized: Record<string, unknown>[],
+  raws: Record<string, unknown>[],
+): void {
+  const secrets = new Set<string>()
+  // Structural URL/path tokens, not identifiers — they appear in the synthetic
+  // output too (a /company/ URL stays a /company/ URL), so matching on them
+  // would be a false positive.
+  const IGNORED_PARTS = new Set([
+    'https',
+    'http',
+    'www',
+    'com',
+    'co',
+    'linkedin',
+    'company',
+    'school',
+    'profile',
+  ])
+
+  for (const raw of raws) {
+    for (const key of [
+      'first_name',
+      'last_name',
+      'full_name',
+      'company_name',
+      'company_linkedin_uid',
+      'company_street_address',
+      'company_postal_code',
+    ]) {
+      const value = raw[key]
+      if (typeof value === 'string' && value.trim().length > 2) {
+        secrets.add(value.trim().toLowerCase())
+      }
+    }
+
+    for (const key of [
+      'email',
+      'personal_email',
+      'linkedin',
+      'company_linkedin',
+      'company_website',
+      'company_domain',
+      'mobile_number',
+      'company_phone',
+    ]) {
+      const value = raw[key]
+      if (typeof value !== 'string' || !value.trim()) continue
+      secrets.add(value.trim().toLowerCase())
+      // Distinctive parts too: email local part, domain labels, linkedin slug.
+      for (const part of value.toLowerCase().split(/[@/:.\s]+/)) {
+        if (part.length > 4 && !IGNORED_PARTS.has(part)) secrets.add(part)
+      }
+    }
+  }
+
+  const haystack = JSON.stringify(sanitized).toLowerCase()
+  const leaked = [...secrets].filter((secret) => haystack.includes(secret))
+
+  if (leaked.length) {
+    throw new Error(
+      `Sanitization leak — these real values survived into the committed sample:\n  ${leaked
+        .slice(0, 20)
+        .join('\n  ')}`,
+    )
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +322,6 @@ function collectFields(
   }
 }
 
-/** Heuristic semantic buckets, so coverage is reported even before a mapper exists. */
 const SEMANTIC_BUCKETS: { label: string; match: RegExp }[] = [
   { label: 'email', match: /email/i },
   { label: 'name', match: /(^|_)(first_?name|last_?name|full_?name|name)$/i },
@@ -200,8 +334,7 @@ const SEMANTIC_BUCKETS: { label: string; match: RegExp }[] = [
 ]
 
 function truncate(value: unknown, max = 60): string {
-  const text =
-    typeof value === 'string' ? value : JSON.stringify(value) ?? String(value)
+  const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value))
   if (!text) return ''
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }
@@ -220,33 +353,49 @@ function getFlag(flag: string): string | undefined {
 async function fetchAllItems(datasetId: string): Promise<unknown[]> {
   const all: unknown[] = []
   let offset = 0
-  let total = Infinity
 
-  while (offset < total) {
-    const page = await getDatasetItems(datasetId, { offset, limit: 1000, clean: true })
-    total = page.total
+  for (;;) {
+    // clean:false so offset/limit and the reported total refer to the same raw
+    // item space (see lib/apify.ts).
+    const page = await getDatasetItems(datasetId, { offset, limit: 1000, clean: false })
+    if (page.items.length === 0) break
     all.push(...page.items)
-    if (page.items.length === 0 && offset >= page.total) break
-    offset += 1000
+    offset += page.items.length
+    if (page.total !== null && offset >= page.total) break
     if (all.length > 100_000) break
   }
 
   return all
 }
 
-async function resolveDataset(): Promise<{
-  datasetId: string
+type Capture = {
+  items: unknown[]
   runId: string | null
   usageTotalUsd: number | null
   status: string
   durationMs: number | null
-}> {
-  const existingDataset = getFlag('--dataset')
+}
 
-  if (existingDataset) {
-    console.log(`Re-deriving fixtures from existing dataset ${existingDataset} (no run started).\n`)
+async function resolveItems(): Promise<Capture> {
+  if (process.argv.includes('--from-raw')) {
+    if (!existsSync(RAW_PATH)) {
+      throw new Error(`--from-raw needs ${RAW_PATH}, which does not exist.`)
+    }
+    console.log(`Rebuilding fixtures from ${RAW_PATH} — no network calls.\n`)
     return {
-      datasetId: existingDataset,
+      items: JSON.parse(readFileSync(RAW_PATH, 'utf8')) as unknown[],
+      runId: null,
+      usageTotalUsd: null,
+      status: 'LOCAL',
+      durationMs: null,
+    }
+  }
+
+  const existingDataset = getFlag('--dataset')
+  if (existingDataset) {
+    console.log(`Re-deriving fixtures from dataset ${existingDataset} (no run started).\n`)
+    return {
+      items: await fetchAllItems(existingDataset),
       runId: null,
       usageTotalUsd: null,
       status: 'REUSED',
@@ -258,14 +407,12 @@ async function resolveDataset(): Promise<{
   if (existsSync(RAW_PATH) && !force) {
     throw new Error(
       `${RAW_PATH} already exists, so the fixture has been captured before.\n` +
-        'This script spends real Apify credits. Re-run with --force only if you ' +
-        'genuinely intend to pay for another run, or pass --dataset <id> to rebuild ' +
-        'the fixtures from an existing dataset for free.',
+        'This script spends real Apify credits. Use --from-raw to rebuild the ' +
+        'sanitized sample offline, --dataset <id> to re-fetch an existing ' +
+        'dataset, or --force only if you genuinely intend to pay for another run.',
     )
   }
 
-  // Required by the actor's pay-per-event pricing (minimum $0.50) — a ceiling,
-  // not a charge. 25 leads actually bills about $0.07.
   const cap = chargeCapUsd('leads_finder', FETCH_COUNT)
 
   console.log(`Starting ${ACTOR_IDS.leads_finder} with fetch_count=${FETCH_COUNT} …`)
@@ -285,7 +432,7 @@ async function resolveDataset(): Promise<{
     if (Date.now() > deadline) {
       throw new Error(
         `Run ${run.id} still ${run.status} after ${MAX_WAIT_MS / 60_000} minutes. ` +
-          `It may finish later — re-derive fixtures for free with:\n` +
+          `Re-derive fixtures for free with:\n` +
           `  pnpm tsx scripts/capture-fixture.ts --dataset ${run.defaultDatasetId}`,
       )
     }
@@ -297,25 +444,22 @@ async function resolveDataset(): Promise<{
 
   console.log(`\nRun finished: ${run.status}`)
 
-  const durationMs =
-    run.startedAt && run.finishedAt
-      ? new Date(run.finishedAt).getTime() - new Date(run.startedAt).getTime()
-      : null
-
   return {
-    datasetId: run.defaultDatasetId,
+    items: await fetchAllItems(run.defaultDatasetId),
     runId: run.id,
     usageTotalUsd: run.usageTotalUsd,
     status: run.status,
-    durationMs,
+    durationMs:
+      run.startedAt && run.finishedAt
+        ? new Date(run.finishedAt).getTime() - new Date(run.startedAt).getTime()
+        : null,
   }
 }
 
 async function main(): Promise<void> {
-  const { datasetId, runId, usageTotalUsd, status, durationMs } = await resolveDataset()
+  const { items, runId, usageTotalUsd, status, durationMs } = await resolveItems()
 
-  const items = await fetchAllItems(datasetId)
-  console.log(`Fetched ${items.length} items from dataset ${datasetId}.\n`)
+  console.log(`Working with ${items.length} items.\n`)
 
   if (items.length === 0) {
     throw new Error(
@@ -326,12 +470,16 @@ async function main(): Promise<void> {
 
   mkdirSync(FIXTURES_DIR, { recursive: true })
 
-  writeFileSync(RAW_PATH, `${JSON.stringify(items, null, 2)}\n`, 'utf8')
-  console.log(`Wrote ${items.length} raw items  -> ${RAW_PATH}  (gitignored)`)
+  if (!process.argv.includes('--from-raw')) {
+    writeFileSync(RAW_PATH, `${JSON.stringify(items, null, 2)}\n`, 'utf8')
+    console.log(`Wrote ${items.length} raw items  -> ${RAW_PATH}  (gitignored)`)
+  }
 
-  const sample = items
-    .slice(0, SAMPLE_SIZE)
-    .map((item, index) => sanitizeObject(item as Record<string, unknown>, index))
+  const rawSample = items.slice(0, SAMPLE_SIZE) as Record<string, unknown>[]
+  const sample = rawSample.map((item, index) => sanitizeItem(item, index))
+
+  assertNoLeakage(sample, rawSample)
+  console.log('Sanitization verified: no real name, email, phone, domain or LinkedIn survived.')
 
   writeFileSync(SAMPLE_PATH, `${JSON.stringify(sample, null, 2)}\n`, 'utf8')
   console.log(`Wrote ${sample.length} sanitized items -> ${SAMPLE_PATH}  (committed)\n`)
@@ -361,17 +509,16 @@ async function main(): Promise<void> {
 
   console.log(`Field inventory (${rows.length} paths across ${items.length} items)`)
   console.log('-'.repeat(96))
-  console.log(`  ${'field'.padEnd(38)} ${'fill'.padEnd(8)} ${'type'.padEnd(8)} example`)
+  console.log(`  ${'field'.padEnd(30)} ${'fill'.padEnd(6)} ${'type'.padEnd(8)} example`)
   for (const row of rows) {
     const pct = ((row.filled / items.length) * 100).toFixed(0)
     console.log(
-      `  ${row.path.padEnd(38)} ${`${pct}%`.padEnd(8)} ${[...row.types]
+      `  ${row.path.padEnd(30)} ${`${pct}%`.padEnd(6)} ${[...row.types]
         .join('|')
         .padEnd(8)} ${truncate(row.example)}`,
     )
   }
 
-  // --- semantic coverage --------------------------------------------------
   console.log(`\nSemantic coverage (any matching field non-empty)`)
   console.log('-'.repeat(96))
   for (const bucket of SEMANTIC_BUCKETS) {
@@ -381,10 +528,7 @@ async function main(): Promise<void> {
       return matching.some((row) => {
         const value = row.path
           .split('.')
-          .reduce<unknown>(
-            (acc, key) => (isPlainObject(acc) ? acc[key] : undefined),
-            item,
-          )
+          .reduce<unknown>((acc, key) => (isPlainObject(acc) ? acc[key] : undefined), item)
         return (
           value !== null &&
           value !== undefined &&
@@ -394,15 +538,11 @@ async function main(): Promise<void> {
       })
     }).length
 
-    const pct = ((covered / items.length) * 100).toFixed(0)
     console.log(
-      `  ${bucket.label.padEnd(10)} ${`${pct}%`.padStart(5)}  (${covered}/${items.length})  ` +
+      `  ${bucket.label.padEnd(10)} ${`${((covered / items.length) * 100).toFixed(0)}%`.padStart(5)}  (${covered}/${items.length})  ` +
         `fields: ${matching.map((r) => r.path).join(', ') || 'none'}`,
     )
   }
-
-  console.log('\nFirst raw item:')
-  console.log(JSON.stringify(items[0], null, 2).slice(0, 4000))
 }
 
 main().catch((error: unknown) => {

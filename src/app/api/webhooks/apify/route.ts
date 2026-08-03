@@ -17,7 +17,12 @@
 
 import { after, NextResponse, type NextRequest } from 'next/server'
 
-import { apifyStatusToRunStatus, getRun, isTerminalApifyStatus } from '@/lib/apify'
+import {
+  APIFY_WEBHOOK_SECRET_HEADER,
+  apifyStatusToRunStatus,
+  getRun,
+  isTerminalApifyStatus,
+} from '@/lib/apify'
 import { errorMessage, getAdminClient, secretsMatch, serviceRoleMissingResponse } from '@/lib/api'
 import { ingestRun } from '@/lib/ingest'
 
@@ -27,8 +32,15 @@ export const maxDuration = 300
 const CLAIMABLE_STATUSES = ['starting', 'running', 'succeeded'] as const
 
 export async function POST(request: NextRequest) {
-  const token = request.nextUrl.searchParams.get('token')
-  if (!secretsMatch(token, process.env.APIFY_WEBHOOK_SECRET)) {
+  // The secret now rides in a header (set via Apify's webhook `headersTemplate`)
+  // rather than the URL, so it cannot leak through request logs, referrers or
+  // error reports. `?token=` is still accepted for webhooks registered before
+  // the switch — drop it once no in-flight run carries one.
+  const expected = process.env.APIFY_WEBHOOK_SECRET
+  const headerSecret = request.headers.get(APIFY_WEBHOOK_SECRET_HEADER)
+  const querySecret = request.nextUrl.searchParams.get('token')
+
+  if (!secretsMatch(headerSecret, expected) && !secretsMatch(querySecret, expected)) {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
   }
 

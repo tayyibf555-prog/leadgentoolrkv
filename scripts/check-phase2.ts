@@ -29,8 +29,11 @@ import {
 import {
   LEAD_LOOKUP_SELECT,
   MERGEABLE_COLUMNS,
+  STUCK_INGEST_MS,
+  collidingKeyColumns,
   fillNullPatch,
   planBatch,
+  resumeClaimFilter,
   type ExistingLeadRow,
 } from '../src/lib/ingest'
 import { getMapper } from '../src/lib/mappers'
@@ -242,18 +245,84 @@ for (const lead of mappedSynthetic) {
   }
 }
 
-section('mapper — real actor output')
-const realPath = existsSync(RAW) ? RAW : existsSync(SAMPLE) ? SAMPLE : null
+section('mapper — committed sample (exact expected values)')
 
-if (!realPath) {
-  console.log('  SKIPPED — no captured fixture on disk.')
-  console.log('  Neither fixtures/leads-finder.raw.local.json nor .sample.json exists, so the')
-  console.log('  mapper has NOT been checked against real actor output. Capture one with:')
-  console.log('      pnpm tsx scripts/capture-fixture.ts')
-  console.log('  (blocked until the actor is approved in the Apify Console — see fixtures/README.md)')
-} else {
+// The sample is sanitized but structurally identical to real actor output, so
+// these are exact — they pin the behaviours most likely to regress silently.
+ok(existsSync(SAMPLE), 'fixtures/leads-finder.sample.json is committed', `missing: ${SAMPLE}`)
+
+if (existsSync(SAMPLE)) {
+  const sampleItems = readJson(SAMPLE)
+  eq(sampleItems.length, 3, 'sample has 3 items')
+
+  const s = sampleItems.map((item) => mapper.mapItem(item))
+  const [s0, s1, s2] = s
+
+  ok(s.every((lead) => lead !== null), 'every sample item maps')
+
+  // --- item 0: title precedence + domain fallback from the email ------------
+  // job_title is "Founder" while headline is "Founder At Northwind Talent";
+  // the mapper must prefer job_title.
+  eq(s0?.title, 'Founder', 'title comes from job_title, not headline')
+  eq(s0?.full_name, 'Alex Doe', 'full_name')
+  eq(s0?.first_name, 'Alex', 'first_name')
+  eq(s0?.last_name, 'Doe', 'last_name')
+  eq(s0?.email, 'alex.doe@northwind-talent.co.uk', 'email')
+  eq(s0?.email_norm, 'alex.doe@northwind-talent.co.uk', 'email_norm is lowercase')
+  eq(s0?.linkedin_slug, 'alex-doe-1', 'linkedin_slug from the person linkedin field')
+  eq(s0?.company, 'Northwind Talent', 'company from company_name')
+  // company_domain AND company_website are both null on this item, so the
+  // domain has to come from the email — the fallback path.
+  eq(s0?.company_domain, 'northwind-talent.co.uk', 'company_domain falls back to the email domain')
+  eq(s0?.name_company_key, 'alex doe|northwind-talent.co.uk', 'name_company_key')
+  eq(s0?.location, 'London, England, United Kingdom', 'location joins city/state/country')
+  eq(s0?.kind, 'person', 'kind')
+  eq(s0?.source, 'leads_finder', 'source')
+
+  // --- company_size: the actor emits a NUMBER, the column is text -----------
+  eq(s0?.company_size, '2', 'company_size 2 (number) coerces to "2" (string)')
+  eq(typeof s0?.company_size, 'string', 'company_size is a string')
+  eq(s2?.company_size, '38', 'company_size 38 coerces to "38"')
+
+  // --- item 1: domain from the explicit field, partial location ------------
+  eq(s1?.company_domain, 'brightfold.ai', 'company_domain from company_domain field')
+  eq(s1?.company, 'Brightfold', 'company name is NOT the person name')
+  eq(s1?.location, 'United Kingdom', 'location with only country present')
+  eq(s1?.linkedin_slug, 'jordan-roe-2', 'linkedin_slug')
+
+  // --- item 2 --------------------------------------------------------------
+  eq(s2?.title, 'Chief Executive Officer', 'title')
+  eq(s2?.company_domain, 'cobaltyard.io', 'company_domain')
+  eq(s2?.location, 'Wilton, England, United Kingdom', 'location')
+
+  // company_linkedin is a /company/ URL on every item and must never become a
+  // person's dedupe key.
+  const companySlugs = ['northwind-talent', 'brightfold', 'cobalt-yard']
+  for (const [index, lead] of s.entries()) {
+    ok(
+      !companySlugs.includes(String(lead?.linkedin_slug)),
+      `sample item ${index}: company LinkedIn page did not become the person slug`,
+    )
+  }
+}
+
+section('mapper — real actor output')
+
+// A missing fixture is a FAILURE, not a skip: without it the mapper is
+// unverified against anything the actor actually emits.
+const realPath = existsSync(RAW) ? RAW : existsSync(SAMPLE) ? SAMPLE : null
+ok(
+  realPath !== null,
+  'a captured fixture is present (raw.local.json or sample.json)',
+  'run: pnpm tsx scripts/capture-fixture.ts',
+)
+
+if (realPath) {
   const items = readJson(realPath)
   console.log(`  using ${realPath.replace(process.cwd(), '.')} (${items.length} items)`)
+  if (!existsSync(RAW)) {
+    console.log('  NOTE: raw fixture absent, checking against the 3-item sanitized sample only.')
+  }
 
   const mapped = items.map((item) => mapper.mapItem(item))
   const nonNull = mapped.filter((lead): lead is CanonicalLeadInsert => lead !== null)
@@ -277,6 +346,23 @@ if (!realPath) {
   )
   ok(badCase.length === 0, 'every email_norm is lowercase', `${badCase.length} were not`)
 
+  const badSize = nonNull.filter(
+    (lead) => lead.company_size !== null && typeof lead.company_size !== 'string',
+  )
+  ok(badSize.length === 0, 'every company_size is a string', `${badSize.length} were not`)
+
+  // A real batch must be plannable without self-conflicting.
+  const plan = planBatch(nonNull, [])
+  for (const column of ['email_norm', 'linkedin_slug'] as const) {
+    const values = plan.inserts
+      .map((insert) => insert.row[column])
+      .filter((value): value is string => typeof value === 'string')
+    ok(
+      new Set(values).size === values.length,
+      `planning the real fixture yields no duplicate ${column} across inserts`,
+    )
+  }
+
   const withEmail = nonNull.filter((lead) => lead.email_norm).length
   const withLinkedin = nonNull.filter((lead) => lead.linkedin_slug).length
   const withDomain = nonNull.filter((lead) => lead.company_domain).length
@@ -286,6 +372,7 @@ if (!realPath) {
     `  coverage: email ${pct(withEmail)}, linkedin ${pct(withLinkedin)}, domain ${pct(withDomain)}, title ${pct(withTitle)}`,
   )
 }
+
 
 // ---------------------------------------------------------------------------
 // dedupe planning
@@ -451,15 +538,224 @@ eq(learned.merges.length, 1, 'both items resolve to the same existing lead')
 eq(learned.merges[0]?.itemIndexes.length, 2, 'a key filled by the first item matches the second')
 
 // ---------------------------------------------------------------------------
+// regressions — each reproduces a bug found in review
+// ---------------------------------------------------------------------------
+
+section('regression: two pending inserts must never share a unique key')
+
+// A donated key used to be rebound to the receiving target even though another
+// pending insert still owned it. The multi-row insert then hit 23505, and the
+// row-by-row retry merged two DIFFERENT PEOPLE into one lead.
+const donation = planBatch(
+  [
+    lead({ email_norm: 'e1@a.com', email: 'e1@a.com', full_name: 'Person One' }),
+    lead({
+      linkedin_slug: 'shared-slug',
+      linkedin_url: 'https://linkedin.com/in/shared-slug',
+      full_name: 'Person Two',
+    }),
+    lead({
+      email_norm: 'e1@a.com',
+      linkedin_slug: 'shared-slug',
+      linkedin_url: 'https://linkedin.com/in/shared-slug',
+    }),
+  ],
+  [],
+)
+
+const donatedSlugs = donation.inserts
+  .map((insert) => insert.row.linkedin_slug)
+  .filter((value): value is string => typeof value === 'string')
+
+eq(donation.inserts.length, 2, 'three items produce two inserts')
+ok(
+  new Set(donatedSlugs).size === donatedSlugs.length,
+  'no duplicate linkedin_slug across pending inserts',
+  JSON.stringify(donatedSlugs),
+)
+eq(donation.inserts[0]?.row.linkedin_slug, null, 'the email-matched insert does not steal the slug')
+eq(donation.inserts[1]?.row.linkedin_slug, 'shared-slug', 'the original slug owner keeps it')
+eq(
+  donation.inserts[0]?.row.linkedin_url,
+  null,
+  'linkedin_url is dropped with the slug, never left pointing at another person',
+)
+
+// Same shape, colliding on email instead.
+const donationEmail = planBatch(
+  [
+    lead({ linkedin_slug: 's1', linkedin_url: 'https://linkedin.com/in/s1' }),
+    lead({ email_norm: 'shared@a.com', email: 'shared@a.com' }),
+    lead({
+      linkedin_slug: 's1',
+      linkedin_url: 'https://linkedin.com/in/s1',
+      email_norm: 'shared@a.com',
+      email: 'shared@a.com',
+    }),
+  ],
+  [],
+)
+const donatedEmails = donationEmail.inserts
+  .map((insert) => insert.row.email_norm)
+  .filter((value): value is string => typeof value === 'string')
+ok(
+  new Set(donatedEmails).size === donatedEmails.length,
+  'no duplicate email_norm across pending inserts',
+  JSON.stringify(donatedEmails),
+)
+
+section('regression: cross-key hijack')
+
+// Item 0 matches lead A by email and also carries lead B's LinkedIn slug.
+// Rebinding that slug to A used to route B's later slug-only item into A.
+const leadA = existing({ id: 'lead-A', email_norm: 'jane@acme.com', email: 'jane@acme.com' })
+const leadB = existing({
+  id: 'lead-B',
+  linkedin_slug: 'jane-doe',
+  linkedin_url: 'https://linkedin.com/in/jane-doe',
+})
+
+const crossKey = planBatch(
+  [
+    lead({
+      email_norm: 'jane@acme.com',
+      linkedin_slug: 'jane-doe',
+      linkedin_url: 'https://linkedin.com/in/jane-doe',
+      title: 'CTO',
+    }),
+    lead({ linkedin_slug: 'jane-doe', title: 'Later Item', company: 'B Corp' }),
+  ],
+  [leadA, leadB],
+)
+
+const mergeA = crossKey.merges.find((merge) => merge.leadId === 'lead-A')
+const mergeB = crossKey.merges.find((merge) => merge.leadId === 'lead-B')
+
+ok(!mergeA?.itemIndexes.includes(1), "item 1 (B's slug) is not routed to lead A")
+ok(mergeB?.itemIndexes.includes(1) === true, 'item 1 is routed to lead B, its real owner')
+ok(
+  !('linkedin_slug' in (mergeA?.patch ?? {})),
+  "lead A's patch does not carry lead B's linkedin_slug",
+)
+ok(
+  !('linkedin_url' in (mergeA?.patch ?? {})),
+  "lead A's patch does not carry lead B's linkedin_url either",
+)
+eq(mergeA?.patch.title, 'CTO', 'lead A still receives the non-conflicting columns')
+
+section('regression: 23505 retry keeps email and email_norm atomic')
+
+// Stripping every key column on a conflict wrote `email` without `email_norm`,
+// producing a lead that could never be deduped again.
+const linkedinCollision = collidingKeyColumns({
+  code: '23505',
+  message:
+    'duplicate key value violates unique constraint "leads_linkedin_slug_uq"',
+  details: null,
+  hint: null,
+})
+ok(
+  linkedinCollision.includes('linkedin_slug') && linkedinCollision.includes('linkedin_url'),
+  'a linkedin collision drops the slug and its url',
+)
+ok(
+  !linkedinCollision.includes('email_norm') && !linkedinCollision.includes('email'),
+  'a linkedin collision leaves email untouched',
+)
+
+const emailCollision = collidingKeyColumns({
+  code: '23505',
+  message: 'duplicate key value violates unique constraint "leads_email_norm_uq"',
+  details: null,
+  hint: null,
+})
+ok(
+  emailCollision.includes('email_norm') && emailCollision.includes('email'),
+  'an email collision drops email_norm AND email together',
+)
+ok(!emailCollision.includes('linkedin_slug'), 'an email collision leaves linkedin untouched')
+
+const unknownCollision = collidingKeyColumns({
+  code: '23505',
+  message: 'duplicate key value violates unique constraint "something_else"',
+  details: null,
+  hint: null,
+})
+for (const column of ['email_norm', 'email', 'linkedin_slug', 'linkedin_url'] as const) {
+  ok(unknownCollision.includes(column), `an unrecognised constraint drops ${column} defensively`)
+}
+
+// The property that actually matters, whatever the constraint.
+for (const columns of [linkedinCollision, emailCollision, unknownCollision]) {
+  const patch: Record<string, unknown> = {
+    email: 'jane@acme.com',
+    email_norm: 'jane@acme.com',
+    linkedin_url: 'https://linkedin.com/in/jane',
+    linkedin_slug: 'jane',
+    title: 'CTO',
+  }
+  for (const column of columns) delete patch[column]
+  ok(
+    ('email' in patch) === ('email_norm' in patch),
+    'email and email_norm are always written together or not at all',
+  )
+  ok(
+    ('linkedin_url' in patch) === ('linkedin_slug' in patch),
+    'linkedin_url and linkedin_slug are always written together or not at all',
+  )
+}
+
+section('regression: stalled-ingest takeover is exclusive')
+
+// `status IN ('ingesting','ingest_failed')` alone matches a healthy in-flight
+// ingestion, so every caller "claims" it and the dataset is ingested twice.
+const now = Date.parse('2026-08-03T12:00:00.000Z')
+const filter = resumeClaimFilter(now)
+ok(filter.includes('status.eq.ingest_failed'), 'a failed ingest can always be taken over')
+ok(filter.includes('updated_at.lt.'), 'an ingesting run is only taken over when stale')
+eq(
+  filter,
+  `status.eq.ingest_failed,updated_at.lt.${new Date(now - STUCK_INGEST_MS).toISOString()}`,
+  'the cutoff is exactly STUCK_INGEST_MS in the past',
+)
+eq(STUCK_INGEST_MS, 5 * 60_000, 'the stale threshold is five minutes')
+
+section('regression: every item is accounted for')
+
+// leadsNew counts ROWS while leadsMerged counts ITEMS, so the two must be
+// reconciled explicitly or items vanish from the totals.
+const accounting = planBatch(
+  [
+    lead({ email_norm: 'd@a.com' }),
+    lead({ email_norm: 'd@a.com' }),
+    lead({ email_norm: 'd@a.com' }),
+  ],
+  [],
+)
+eq(accounting.inserts.length, 1, 'three identical new items collapse to one insert')
+const plannedNew = accounting.inserts.length
+const plannedMerged =
+  accounting.inserts.reduce((sum, insert) => sum + insert.itemIndexes.length - 1, 0) +
+  accounting.merges.reduce((sum, merge) => sum + merge.itemIndexes.length, 0)
+eq(plannedNew + plannedMerged, 3, 'new + merged accounts for all three items')
+
+const accountingExisting = planBatch(
+  [lead({ email_norm: 'd@a.com' }), lead({ email_norm: 'd@a.com' })],
+  [existing({ id: 'x', email_norm: 'd@a.com' })],
+)
+eq(
+  accountingExisting.merges.reduce((sum, merge) => sum + merge.itemIndexes.length, 0),
+  2,
+  'both items merging into one existing lead are counted individually',
+)
+
+// ---------------------------------------------------------------------------
 // summary
 // ---------------------------------------------------------------------------
 
 console.log(`\n${'='.repeat(48)}`)
 if (failures.length === 0) {
   console.log(`PASS — ${passed} checks`)
-  if (!realPath) {
-    console.log('NOTE: the real-fixture section was skipped (see above).')
-  }
 } else {
   console.log(`FAIL — ${failures.length} of ${passed + failures.length} checks failed:`)
   for (const failure of failures) console.log(`  - ${failure}`)

@@ -9,6 +9,12 @@
  *
  * `text` columns constrained by CHECK (not by a Postgres enum) are typed as
  * `string` here; the semantic string unions live in `src/types/domain.ts`.
+ *
+ * HAND-EDITED since generation: the three columns added by
+ * `supabase/migrations/0004_pipeline.sql` (lead_sources.item_index,
+ * runs.mapper_version, runs.items_skipped) are declared below so the ingestion
+ * code typechecks before that migration is applied. Re-running the generator
+ * after applying 0004 reproduces them and this note can go.
  */
 
 export type Json =
@@ -93,6 +99,7 @@ export type Database = {
         Row: {
           created_at: string
           id: string
+          item_index: number | null
           lead_id: string
           run_id: string | null
           source: string
@@ -101,6 +108,7 @@ export type Database = {
         Insert: {
           created_at?: string
           id?: string
+          item_index?: number | null
           lead_id: string
           run_id?: string | null
           source: string
@@ -109,6 +117,7 @@ export type Database = {
         Update: {
           created_at?: string
           id?: string
+          item_index?: number | null
           lead_id?: string
           run_id?: string | null
           source?: string
@@ -307,9 +316,11 @@ export type Database = {
           ingested_at: string | null
           input: Json
           item_count: number
+          items_skipped: number
           kind: string
           leads_merged: number
           leads_new: number
+          mapper_version: number | null
           mode: string
           segment_id: string | null
           source: string
@@ -332,9 +343,11 @@ export type Database = {
           ingested_at?: string | null
           input: Json
           item_count?: number
+          items_skipped?: number
           kind: string
           leads_merged?: number
           leads_new?: number
+          mapper_version?: number | null
           mode: string
           segment_id?: string | null
           source: string
@@ -357,9 +370,11 @@ export type Database = {
           ingested_at?: string | null
           input?: Json
           item_count?: number
+          items_skipped?: number
           kind?: string
           leads_merged?: number
           leads_new?: number
+          mapper_version?: number | null
           mode?: string
           segment_id?: string | null
           source?: string

@@ -8,12 +8,23 @@
  * `planBatch`, which is pure and covered by `scripts/check-phase2.ts`.
  *
  * Shape of a run:
- *   page the dataset from `runs.ingest_cursor` (1000 at a time)
- *     -> map each item through the source's mapper
- *       -> per 500 mapped items: one batched lookup, then inserts + fill-null
- *          merges, plus a `lead_sources` row for EVERY item (new or merged)
- *     -> bump counters and the cursor after each batch, so a crash resumes
+ *   page the dataset from `runs.ingest_cursor` (1000 raw items at a time)
+ *     -> per 500 raw items: map, one batched lookup, then inserts + fill-null
+ *        merges, plus a `lead_sources` row for EVERY mapped item
+ *     -> bump counters and the cursor after each BATCH, so a crash resumes at
+ *        the batch boundary rather than replaying a whole page
  *   after ~2000 items, hand off to /api/ingest/continue and return
+ *
+ * Two invariants worth stating up front, because most of the code below exists
+ * to protect them:
+ *
+ *   1. A dedupe key value belongs to exactly ONE lead. Two rows must never
+ *      carry the same email_norm or linkedin_slug — partial unique indexes
+ *      enforce it in the DB, and `planBatch` must never plan a batch that
+ *      violates it, because the recovery path (row-by-row retry, merge on
+ *      conflict) would merge two DIFFERENT PEOPLE together.
+ *   2. A key column and its display companion travel together. Writing `email`
+ *      without `email_norm` produces a lead that can never be deduped again.
  *
  * Nothing here is allowed to be fatal on bad data: unmappable items are
  * counted, logged and skipped.
@@ -29,9 +40,9 @@ import type { CanonicalLeadInsert, RunStatus } from '@/types/domain'
 
 type Db = SupabaseClient<Database>
 
-/** Dataset items fetched per Apify request. */
+/** Raw dataset items fetched per Apify request. */
 const DATASET_PAGE_SIZE = 1000
-/** Mapped items resolved against the DB per lookup+write cycle. */
+/** Raw items resolved against the DB per lookup+write cycle, and the cursor step. */
 const BATCH_SIZE = 500
 /** After this many items in one invocation, hand off rather than risk the 300s limit. */
 const MAX_ITEMS_PER_INVOCATION = 2000
@@ -44,6 +55,28 @@ const OR_FILTER_BUDGET = 3000
 
 /** Postgres unique-violation. */
 const UNIQUE_VIOLATION = '23505'
+
+/** An `ingesting` run is only presumed stuck after this long without an update. */
+export const STUCK_INGEST_MS = 5 * 60_000
+
+/**
+ * PostgREST `or=` filter that makes taking over a stalled ingestion exclusive.
+ *
+ * Claiming with `status IN ('ingesting','ingest_failed')` alone is NOT
+ * exclusive: a row already in `ingesting` matches, so the update is a no-op
+ * that still returns the row and every caller believes it won — two workers
+ * then ingest the same dataset, double-counting and duplicating lead_sources.
+ *
+ * Pairing the status filter with this one means a healthy in-flight ingestion
+ * is excluded (its `updated_at` is recent, bumped by the `runs_set_updated_at`
+ * trigger on every batch), and of two racing takeovers only the first commits:
+ * the second re-evaluates against the row the winner just touched, whose
+ * `updated_at` is now fresh, and matches nothing.
+ */
+export function resumeClaimFilter(now: number = Date.now()): string {
+  const cutoff = new Date(now - STUCK_INGEST_MS).toISOString()
+  return `status.eq.ingest_failed,updated_at.lt.${cutoff}`
+}
 
 /**
  * Columns a merge may fill.
@@ -73,8 +106,31 @@ export const MERGEABLE_COLUMNS = [
 
 export type MergeableColumn = (typeof MERGEABLE_COLUMNS)[number]
 
-/** Columns that back a unique index — dropped from a patch if filling one collides. */
-const KEY_COLUMNS: MergeableColumn[] = ['email_norm', 'linkedin_slug']
+export type KeyColumn = 'email_norm' | 'linkedin_slug' | 'name_company_key'
+
+type KeySpec = {
+  column: KeyColumn
+  /**
+   * The display column that must travel with this key. Dropping `email_norm`
+   * while keeping `email` yields a lead nothing can ever dedupe against.
+   */
+  companion: MergeableColumn | null
+  /** Partial unique index backing this key, used to read a 23505 back. */
+  constraint: string | null
+}
+
+/** Match/claim priority is the order of this list: email, then LinkedIn, then name+domain. */
+export const KEY_SPECS: KeySpec[] = [
+  { column: 'email_norm', companion: 'email', constraint: 'leads_email_norm_uq' },
+  { column: 'linkedin_slug', companion: 'linkedin_url', constraint: 'leads_linkedin_slug_uq' },
+  // name_company_key is indexed but NOT unique: it is a heuristic, so two rows
+  // may legitimately share it. It still participates in ownership so routing
+  // stays stable within a batch.
+  { column: 'name_company_key', companion: null, constraint: null },
+]
+
+/** Only these can raise a 23505 on `leads`. */
+const UNIQUE_KEY_SPECS = KEY_SPECS.filter((spec) => spec.constraint !== null)
 
 export type ExistingLeadRow = Pick<Tables<'leads'>, 'id' | MergeableColumn>
 
@@ -112,11 +168,18 @@ export type BatchPlan = {
 export type IngestResult = {
   runId: string
   status: RunStatus
-  /** Items read from the dataset during THIS invocation. */
+  /** Raw items read from the dataset during THIS invocation. */
   itemsProcessed: number
+  /** New lead ROWS created. */
   leadsNew: number
+  /** ITEMS that attached to an existing or same-batch lead. */
   leadsMerged: number
+  /** Items the mapper could not turn into a lead. */
   skipped: number
+  /** Items that could not be stored at all (lost a race and then vanished). */
+  lost: number
+  /** Items skipped because a previous invocation had already ingested them. */
+  replayed: number
   cursor: number
   /** True when work was handed to /api/ingest/continue. */
   continued: boolean
@@ -155,39 +218,113 @@ export function fillNullPatch(
   return patch
 }
 
-type KeyMaps = {
-  byEmail: Map<string, string>
-  bySlug: Map<string, string>
-  byNameCompany: Map<string, string>
+/** value -> target id, per key column. A target is `existing:<id>` or `insert:<n>`. */
+type KeyMaps = Record<KeyColumn, Map<string, string>>
+
+function emptyKeyMaps(): KeyMaps {
+  return {
+    email_norm: new Map(),
+    linkedin_slug: new Map(),
+    name_company_key: new Map(),
+  }
+}
+
+function keyOwner(maps: KeyMaps, column: KeyColumn, value: unknown): string | null {
+  if (typeof value !== 'string' || !value) return null
+  return maps[column].get(value) ?? null
 }
 
 /** Match priority: email beats LinkedIn beats name+domain. */
 function findMatch(item: CanonicalLeadInsert, maps: KeyMaps): string | null {
-  if (item.email_norm) {
-    const id = maps.byEmail.get(item.email_norm)
-    if (id) return id
-  }
-  if (item.linkedin_slug) {
-    const id = maps.bySlug.get(item.linkedin_slug)
-    if (id) return id
-  }
-  if (item.name_company_key) {
-    const id = maps.byNameCompany.get(item.name_company_key)
-    if (id) return id
+  for (const spec of KEY_SPECS) {
+    const owner = keyOwner(maps, spec.column, item[spec.column])
+    if (owner) return owner
   }
   return null
 }
 
-function registerKeys(
+/**
+ * Registers key values against a target, but NEVER steals one that another
+ * target already owns.
+ *
+ * The unconditional version of this was the source of a data-corrupting bug:
+ * an item matching lead A by email would donate lead B's linkedin_slug to A and
+ * rebind the slug to A, after which slug-only items belonging to B were routed
+ * into A — and A's write carried B's slug, hitting the unique index.
+ */
+function claimKeys(
   maps: KeyMaps,
   target: string,
-  keys: Partial<Record<MergeableColumn, unknown>>,
+  values: Partial<Record<MergeableColumn, unknown>>,
 ): void {
-  if (typeof keys.email_norm === 'string') maps.byEmail.set(keys.email_norm, target)
-  if (typeof keys.linkedin_slug === 'string') maps.bySlug.set(keys.linkedin_slug, target)
-  if (typeof keys.name_company_key === 'string') {
-    maps.byNameCompany.set(keys.name_company_key, target)
+  for (const spec of KEY_SPECS) {
+    const value = values[spec.column]
+    if (typeof value !== 'string' || !value) continue
+    if (maps[spec.column].has(value)) continue
+    maps[spec.column].set(value, target)
   }
+}
+
+/**
+ * Removes key columns the target may not take, because a different lead (or a
+ * different pending insert) already owns that value.
+ *
+ * The companion column goes with it: donating `linkedin_url` while dropping
+ * `linkedin_slug` would point one person's row at another person's profile.
+ */
+function dropConflictingKeys(
+  patch: LeadPatch,
+  maps: KeyMaps,
+  target: string,
+): LeadPatch {
+  const out: LeadPatch = { ...patch }
+
+  for (const spec of KEY_SPECS) {
+    const value = out[spec.column]
+    if (typeof value !== 'string' || !value) continue
+
+    const owner = keyOwner(maps, spec.column, value)
+    if (!owner || owner === target) continue
+
+    delete out[spec.column]
+    if (spec.companion) delete out[spec.companion]
+  }
+
+  return out
+}
+
+/**
+ * Last line of defence before a multi-row insert: if two planned inserts still
+ * carry the same unique key, null it (and its companion) on the later one.
+ *
+ * Should be unreachable given `claimKeys`/`dropConflictingKeys`, but a single
+ * escaped duplicate turns into a 23505 whose recovery merges two different
+ * people, so it is worth the cheap sweep.
+ */
+function dedupeInsertKeys(inserts: PlannedInsert[]): number {
+  let stripped = 0
+
+  for (const spec of UNIQUE_KEY_SPECS) {
+    const seen = new Set<string>()
+
+    for (const planned of inserts) {
+      const value = planned.row[spec.column]
+      if (typeof value !== 'string' || !value) continue
+
+      if (seen.has(value)) {
+        ;(planned.row as Record<string, unknown>)[spec.column] = null
+        if (spec.companion) {
+          ;(planned.row as Record<string, unknown>)[spec.companion] = null
+        }
+        stripped += 1
+        continue
+      }
+
+      seen.add(value)
+    }
+  }
+
+  return stripped
 }
 
 /**
@@ -198,21 +335,17 @@ function registerKeys(
  *   1. matches an existing lead      -> merge (fill-null patch)
  *   2. matches an earlier item in the same batch -> collapse onto that pending
  *      insert, so a batch containing the same person twice cannot self-conflict
- *      on the unique index
  *   3. no match (including keyless items) -> insert
  *
  * State evolves as it goes: once an item contributes an email to a lead, a
- * later item in the same batch carrying that email matches it too.
+ * later item in the same batch carrying that email matches it too — but only
+ * ever for keys that lead legitimately owns.
  */
 export function planBatch(
   mapped: CanonicalLeadInsert[],
   existing: ExistingLeadRow[],
 ): BatchPlan {
-  const maps: KeyMaps = {
-    byEmail: new Map(),
-    bySlug: new Map(),
-    byNameCompany: new Map(),
-  }
+  const maps = emptyKeyMaps()
 
   /** Current column values per target, so repeated fills see earlier ones. */
   const state = new Map<string, Record<string, unknown>>()
@@ -222,56 +355,43 @@ export function planBatch(
   for (const row of existing) {
     const target = `existing:${row.id}`
     state.set(target, { ...row })
-    registerKeys(maps, target, row)
+    claimKeys(maps, target, row)
   }
 
   mapped.forEach((item, index) => {
     const matched = findMatch(item, maps)
 
-    if (matched?.startsWith('existing:')) {
-      const leadId = matched.slice('existing:'.length)
+    if (matched) {
       const current = state.get(matched) ?? {}
-      const patch = fillNullPatch(current, item)
+      const patch = dropConflictingKeys(fillNullPatch(current, item), maps, matched)
 
-      const planned = merges.get(leadId) ?? {
-        leadId,
-        patch: {},
-        itemIndexes: [],
+      if (matched.startsWith('existing:')) {
+        const leadId = matched.slice('existing:'.length)
+        const planned = merges.get(leadId) ?? { leadId, patch: {}, itemIndexes: [] }
+        planned.patch = { ...planned.patch, ...patch }
+        planned.itemIndexes.push(index)
+        merges.set(leadId, planned)
+      } else {
+        const insertIndex = Number(matched.slice('insert:'.length))
+        Object.assign(inserts[insertIndex].row, patch)
+        inserts[insertIndex].itemIndexes.push(index)
       }
-      planned.patch = { ...planned.patch, ...patch }
-      planned.itemIndexes.push(index)
-      merges.set(leadId, planned)
 
       Object.assign(current, patch)
       state.set(matched, current)
-      // A newly filled key must be visible to later items in this batch.
-      registerKeys(maps, matched, patch)
+      claimKeys(maps, matched, patch)
       return
     }
 
-    if (matched?.startsWith('insert:')) {
-      const insertIndex = Number(matched.slice('insert:'.length))
-      const planned = inserts[insertIndex]
-      const current = state.get(matched) ?? {}
-      const patch = fillNullPatch(current, item)
-
-      Object.assign(planned.row, patch)
-      Object.assign(current, patch)
-      state.set(matched, current)
-      registerKeys(maps, matched, patch)
-
-      planned.itemIndexes.push(index)
-      return
-    }
-
-    const insertIndex = inserts.length
-    const target = `insert:${insertIndex}`
+    const target = `insert:${inserts.length}`
     const row = { ...item }
 
     inserts.push({ row, itemIndexes: [index] })
     state.set(target, { ...row })
-    registerKeys(maps, target, row)
+    claimKeys(maps, target, row)
   })
+
+  dedupeInsertKeys(inserts)
 
   return { inserts, merges: [...merges.values()] }
 }
@@ -345,17 +465,14 @@ export async function fetchExistingLeads(
   }
 
   if (combined.length <= OR_FILTER_BUDGET) {
-    const { data, error } = await db
-      .from('leads')
-      .select(LEAD_LOOKUP_SELECT)
-      .or(combined)
+    const { data, error } = await db.from('leads').select(LEAD_LOOKUP_SELECT).or(combined)
 
     if (error) throw new Error(`Lead lookup failed: ${error.message}`)
     collect(data)
     return [...byId.values()]
   }
 
-  const lookups: { column: MergeableColumn; values: string[] }[] = []
+  const lookups: { column: KeyColumn; values: string[] }[] = []
   for (const [column, values] of [
     ['email_norm', emails],
     ['linkedin_slug', slugs],
@@ -383,22 +500,41 @@ export async function fetchExistingLeads(
 // writing
 // ---------------------------------------------------------------------------
 
-function isUniqueViolation(error: { code?: string } | null): boolean {
+type DbError = { code?: string; message?: string; details?: string | null; hint?: string | null }
+
+function isUniqueViolation(error: DbError | null): boolean {
   return error?.code === UNIQUE_VIOLATION
 }
 
-type BatchOutcome = {
-  leadsNew: number
-  leadsMerged: number
-  /** itemIndex -> lead id, for the lead_sources rows. */
-  leadIdByItem: Map<number, string>
+/**
+ * Which key columns to drop after a 23505, read from the constraint name in the
+ * error.
+ *
+ * Stripping every key indiscriminately was a bug: a collision on
+ * `linkedin_slug` would also drop `email_norm` while keeping `email`, leaving a
+ * lead with an address that no future dedupe could ever match. Each key is
+ * dropped WITH its companion, and only the key that actually collided.
+ */
+export function collidingKeyColumns(error: DbError): MergeableColumn[] {
+  const text = [error.message, error.details, error.hint]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+
+  const hits = UNIQUE_KEY_SPECS.filter(
+    (spec) => spec.constraint && text.includes(spec.constraint),
+  )
+
+  // Unrecognised constraint: fall back to dropping both keys, still atomically
+  // with their companions.
+  const specs = hits.length ? hits : UNIQUE_KEY_SPECS
+
+  return specs.flatMap((spec) =>
+    spec.companion ? [spec.column, spec.companion] : [spec.column],
+  )
 }
 
-async function applyMerge(
-  db: Db,
-  leadId: string,
-  patch: LeadPatch,
-): Promise<void> {
+async function applyMerge(db: Db, leadId: string, patch: LeadPatch): Promise<void> {
   if (Object.keys(patch).length === 0) return
 
   const { error } = await db.from('leads').update(patch).eq('id', leadId)
@@ -409,16 +545,12 @@ async function applyMerge(
   }
 
   // Filling a key collided with another lead that already owns it. The
-  // non-key columns are still worth having, so retry without the keys rather
-  // than lose the whole merge.
+  // non-key columns are still worth having, so retry without the colliding key.
   const safePatch: LeadPatch = { ...patch }
-  for (const column of KEY_COLUMNS) delete safePatch[column]
+  for (const column of collidingKeyColumns(error)) delete safePatch[column]
   if (Object.keys(safePatch).length === 0) return
 
-  const { error: retryError } = await db
-    .from('leads')
-    .update(safePatch)
-    .eq('id', leadId)
+  const { error: retryError } = await db.from('leads').update(safePatch).eq('id', leadId)
 
   if (retryError) {
     throw new Error(`Lead merge retry failed (${leadId}): ${retryError.message}`)
@@ -443,6 +575,17 @@ async function mergeConflictedInsert(
   return merge.leadId
 }
 
+type BatchOutcome = {
+  /** New lead rows created. */
+  leadsNew: number
+  /** Items that attached to an existing or same-batch lead. */
+  leadsMerged: number
+  /** Items that could not be stored at all. */
+  lost: number
+  /** itemIndex -> lead id, for the lead_sources rows. */
+  leadIdByItem: Map<number, string>
+}
+
 async function persistPlan(
   db: Db,
   plan: BatchPlan,
@@ -451,14 +594,20 @@ async function persistPlan(
   const leadIdByItem = new Map<number, string>()
   let leadsNew = 0
   let leadsMerged = 0
+  let lost = 0
 
   // --- inserts ------------------------------------------------------------
   // Ids are generated here rather than read back, so every row's id is known
   // without depending on the order PostgREST returns inserted rows in.
-  const withIds = plan.inserts.map((planned) => ({
-    planned,
-    id: crypto.randomUUID(),
-  }))
+  const withIds = plan.inserts.map((planned) => ({ planned, id: crypto.randomUUID() }))
+
+  const recordInsert = (planned: PlannedInsert, id: string) => {
+    leadsNew += 1
+    // The first item created the row; any others collapsed onto it, which is a
+    // merge. This keeps leadsNew + leadsMerged + skipped + lost === items.
+    leadsMerged += planned.itemIndexes.length - 1
+    for (const index of planned.itemIndexes) leadIdByItem.set(index, id)
+  }
 
   if (withIds.length) {
     const rows = withIds.map(({ planned, id }) => ({
@@ -471,10 +620,7 @@ async function persistPlan(
     const { error } = await db.from('leads').insert(rows)
 
     if (!error) {
-      for (const { planned, id } of withIds) {
-        leadsNew += 1
-        for (const index of planned.itemIndexes) leadIdByItem.set(index, id)
-      }
+      for (const { planned, id } of withIds) recordInsert(planned, id)
     } else if (isUniqueViolation(error)) {
       // A concurrent run inserted one of these first. Retry row by row so a
       // single conflict cannot discard the whole batch.
@@ -487,8 +633,7 @@ async function persistPlan(
         })
 
         if (!rowError) {
-          leadsNew += 1
-          for (const index of planned.itemIndexes) leadIdByItem.set(index, id)
+          recordInsert(planned, id)
           continue
         }
 
@@ -497,9 +642,21 @@ async function persistPlan(
         }
 
         const mergedId = await mergeConflictedInsert(db, planned)
+
         if (mergedId) {
           leadsMerged += planned.itemIndexes.length
           for (const index of planned.itemIndexes) leadIdByItem.set(index, mergedId)
+        } else {
+          // The row that won the race is gone again (deleted between the
+          // conflict and the re-read). Never silent: these items have no lead
+          // and get no lead_sources row.
+          lost += planned.itemIndexes.length
+          console.error(
+            `[ingest] run ${context.runId}: lost ${planned.itemIndexes.length} item(s) — ` +
+              `insert hit 23505 but no owning lead could be found on re-read ` +
+              `(email_norm=${JSON.stringify(planned.row.email_norm)}, ` +
+              `linkedin_slug=${JSON.stringify(planned.row.linkedin_slug)}).`,
+          )
         }
       }
     } else {
@@ -514,13 +671,21 @@ async function persistPlan(
     for (const index of merge.itemIndexes) leadIdByItem.set(index, merge.leadId)
   }
 
-  return { leadsNew, leadsMerged, leadIdByItem }
+  return { leadsNew, leadsMerged, lost, leadIdByItem }
 }
 
-/** Provenance for every ingested item, merged or not. */
+/**
+ * Provenance for every ingested item, merged or not.
+ *
+ * `item_index` is the item's absolute offset in the dataset, which makes the
+ * write idempotent: replaying a batch after a crash upserts onto the same
+ * (run_id, item_index, lead_id) and changes nothing. Requires migration
+ * 0004_pipeline.sql to be applied.
+ */
 async function writeLeadSources(
   db: Db,
   mapped: CanonicalLeadInsert[],
+  itemIndexes: number[],
   outcome: BatchOutcome,
   context: { runId: string },
 ): Promise<void> {
@@ -533,25 +698,64 @@ async function writeLeadSources(
         run_id: context.runId,
         source: item.source,
         source_payload: item.source_payload ?? {},
+        item_index: itemIndexes[index] ?? null,
       }
     })
     .filter((row): row is NonNullable<typeof row> => row !== null)
 
   if (!rows.length) return
 
-  const { error } = await db.from('lead_sources').insert(rows)
+  const { error } = await db
+    .from('lead_sources')
+    .upsert(rows, { onConflict: 'run_id,item_index,lead_id', ignoreDuplicates: true })
+
   if (error) throw new Error(`lead_sources insert failed: ${error.message}`)
+}
+
+/**
+ * Dataset offsets this run has already recorded provenance for.
+ *
+ * Makes a replayed batch a no-op even for leads that carry NO dedupe key: a
+ * keyless lead cannot be found by `fetchExistingLeads`, so re-processing its
+ * batch would insert a second copy. `lead_sources.item_index` is the only
+ * durable record that a given dataset offset was already handled.
+ *
+ * Only the first batch of an invocation can be a replay (the cursor is written
+ * after every batch, so anything later in this pass is definitionally new),
+ * which keeps this to one indexed lookup per resume rather than per batch.
+ */
+async function fetchIngestedItemIndexes(
+  db: Db,
+  runId: string,
+  fromIndex: number,
+  toIndex: number,
+): Promise<Set<number>> {
+  const { data, error } = await db
+    .from('lead_sources')
+    .select('item_index')
+    .eq('run_id', runId)
+    .gte('item_index', fromIndex)
+    .lt('item_index', toIndex)
+
+  if (error) {
+    // Not fatal: worst case a replayed batch re-inserts, which is the old
+    // behaviour. Better to ingest than to stall.
+    console.warn(`[ingest] could not read replay markers for run ${runId}:`, error.message)
+    return new Set()
+  }
+
+  const seen = new Set<number>()
+  for (const row of data ?? []) {
+    if (typeof row.item_index === 'number') seen.add(row.item_index)
+  }
+  return seen
 }
 
 // ---------------------------------------------------------------------------
 // orchestration
 // ---------------------------------------------------------------------------
 
-async function markIngestFailed(
-  db: Db,
-  runId: string,
-  message: string,
-): Promise<void> {
+async function markIngestFailed(db: Db, runId: string, message: string): Promise<void> {
   // The cursor is deliberately left alone so a retry resumes where this stopped.
   await db
     .from('runs')
@@ -580,10 +784,7 @@ async function requestContinuation(runId: string): Promise<boolean> {
   try {
     await fetch(`${baseUrl.replace(/\/$/, '')}/api/ingest/continue`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-internal-secret': secret,
-      },
+      headers: { 'Content-Type': 'application/json', 'x-internal-secret': secret },
       body: JSON.stringify({ runId }),
       signal: AbortSignal.timeout(10_000),
     })
@@ -608,6 +809,8 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
     leadsNew: 0,
     leadsMerged: 0,
     skipped: 0,
+    lost: 0,
+    replayed: 0,
     cursor: 0,
     continued: false,
   }
@@ -635,11 +838,14 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
   let itemCount = run.item_count
   let leadsNew = run.leads_new
   let leadsMerged = run.leads_merged
+  let skippedTotal = run.items_skipped ?? 0
 
   let processedThisInvocation = 0
   let newThisInvocation = 0
   let mergedThisInvocation = 0
   let skipped = 0
+  let lost = 0
+  let replayed = 0
 
   try {
     const mapper = getMapper(run.source)
@@ -651,68 +857,119 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
       }
       const apifyRun = await getRun(run.apify_run_id)
       datasetId = apifyRun.defaultDatasetId
-      await db.from('runs').update({ apify_dataset_id: datasetId }).eq('id', runId)
     }
 
-    let datasetTotal = Number.POSITIVE_INFINITY
+    // Records which mapper produced these leads, so a later mapper fix can be
+    // replayed over the archived payloads selectively.
+    await db
+      .from('runs')
+      .update({ apify_dataset_id: datasetId, mapper_version: mapper.version })
+      .eq('id', runId)
+
+    let datasetTotal: number | null = null
     let complete = false
 
     while (processedThisInvocation < MAX_ITEMS_PER_INVOCATION) {
+      // clean:false — with clean on, `items.length`, the cursor and `total`
+      // live in three different spaces and the cursor cannot be exact. Empty
+      // items are cheap to fetch and the mapper skips them anyway.
       const page = await getDatasetItems(datasetId, {
         offset: cursor,
         limit: DATASET_PAGE_SIZE,
-        clean: true,
+        clean: false,
       })
 
       datasetTotal = page.total
 
-      const mapped: CanonicalLeadInsert[] = []
-      for (const raw of page.items) {
-        const lead = mapper.mapItem(raw)
-        if (lead) mapped.push(lead)
-        else skipped += 1
+      if (page.items.length === 0) {
+        complete = true
+        break
       }
 
-      for (let offset = 0; offset < mapped.length; offset += BATCH_SIZE) {
-        const batch = mapped.slice(offset, offset + BATCH_SIZE)
-        const existing = await fetchExistingLeads(db, batch)
-        const plan = planBatch(batch, existing)
+      const pageStart = cursor
 
-        const outcome = await persistPlan(db, plan, {
-          runId: run.id,
-          segmentId: run.segment_id,
+      for (let start = 0; start < page.items.length; start += BATCH_SIZE) {
+        const chunk = page.items.slice(start, start + BATCH_SIZE)
+        const baseIndex = pageStart + start
+
+        // Only the first batch of an invocation can be a replay of work that
+        // already landed but whose cursor write did not commit.
+        const alreadyDone =
+          processedThisInvocation === 0
+            ? await fetchIngestedItemIndexes(
+                db,
+                run.id,
+                baseIndex,
+                baseIndex + chunk.length,
+              )
+            : new Set<number>()
+
+        const mapped: CanonicalLeadInsert[] = []
+        const itemIndexes: number[] = []
+
+        chunk.forEach((raw, offset) => {
+          const itemIndex = baseIndex + offset
+          if (alreadyDone.has(itemIndex)) {
+            replayed += 1
+            return
+          }
+
+          const lead = mapper.mapItem(raw)
+          if (lead) {
+            mapped.push(lead)
+            itemIndexes.push(itemIndex)
+          } else {
+            skipped += 1
+          }
         })
-        await writeLeadSources(db, batch, outcome, { runId: run.id })
 
-        leadsNew += outcome.leadsNew
-        leadsMerged += outcome.leadsMerged
-        newThisInvocation += outcome.leadsNew
-        mergedThisInvocation += outcome.leadsMerged
+        if (mapped.length) {
+          const existing = await fetchExistingLeads(db, mapped)
+          const plan = planBatch(mapped, existing)
+          const outcome = await persistPlan(db, plan, {
+            runId: run.id,
+            segmentId: run.segment_id,
+          })
+          await writeLeadSources(db, mapped, itemIndexes, outcome, { runId: run.id })
+
+          leadsNew += outcome.leadsNew
+          leadsMerged += outcome.leadsMerged
+          newThisInvocation += outcome.leadsNew
+          mergedThisInvocation += outcome.leadsMerged
+          lost += outcome.lost
+        }
+
+        // Cursor advances by RAW items consumed, per BATCH — a crash mid-page
+        // resumes at this boundary instead of replaying up to 1000 items.
+        cursor = baseIndex + chunk.length
+        itemCount += chunk.length
+        processedThisInvocation += chunk.length
+
+        await db
+          .from('runs')
+          .update({
+            item_count: itemCount,
+            leads_new: leadsNew,
+            leads_merged: leadsMerged,
+            items_skipped: skippedTotal + skipped,
+            ingest_cursor: cursor,
+          })
+          .eq('id', runId)
       }
 
-      itemCount += page.items.length
-      processedThisInvocation += page.items.length
+      if (datasetTotal !== null && cursor >= datasetTotal) {
+        complete = true
+        break
+      }
 
-      // Advance by the REQUESTED page size, not items.length: `clean=true`
-      // filters after offset/limit are applied, so a short page mid-dataset is
-      // normal and advancing by items.length would re-read rows forever.
-      cursor = Math.min(cursor + DATASET_PAGE_SIZE, Math.max(datasetTotal, 0))
-
-      await db
-        .from('runs')
-        .update({
-          item_count: itemCount,
-          leads_new: leadsNew,
-          leads_merged: leadsMerged,
-          ingest_cursor: cursor,
-        })
-        .eq('id', runId)
-
-      if (cursor >= datasetTotal) {
+      // A short page means the dataset is exhausted (exact, because clean:false).
+      if (page.items.length < DATASET_PAGE_SIZE) {
         complete = true
         break
       }
     }
+
+    skippedTotal += skipped
 
     if (!complete) {
       const continued = await requestContinuation(runId)
@@ -723,6 +980,8 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
         leadsNew: newThisInvocation,
         leadsMerged: mergedThisInvocation,
         skipped,
+        lost,
+        replayed,
         cursor,
         continued,
         note: continued
@@ -733,24 +992,25 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
 
     // --- finalize ---------------------------------------------------------
     // The final status comes from Apify, not from the caller: a failed or
-    // aborted run still ingests whatever partial data it produced, and this
-    // keeps that truth in one place.
+    // aborted run still ingests whatever partial data it produced.
     let finalStatus: RunStatus = 'ingested'
     let costActual: number | null = null
     let error: string | null = null
+    let apifyStatusConfirmed = true
 
     if (run.apify_run_id) {
       try {
         const apifyRun = await getRun(run.apify_run_id)
-        const mapped = apifyStatusToRunStatus(apifyRun.status)
+        const mappedStatus = apifyStatusToRunStatus(apifyRun.status)
 
-        if (mapped !== 'succeeded' && mapped !== 'running') {
-          finalStatus = mapped
+        if (mappedStatus !== 'succeeded' && mappedStatus !== 'running') {
+          finalStatus = mappedStatus
           error = `Apify run ${apifyRun.status}. Ingested ${itemCount} partial item(s): ${leadsNew} new, ${leadsMerged} merged.`
         }
 
         costActual = apifyRun.usageTotalUsd
       } catch (apifyError) {
+        apifyStatusConfirmed = false
         console.warn(
           `[ingest] could not read Apify run ${run.apify_run_id} for final status/cost:`,
           apifyError,
@@ -758,10 +1018,43 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
       }
     }
 
+    if (!apifyStatusConfirmed) {
+      // Defaulting to 'ingested' here would present a FAILED Apify run as a
+      // clean success. Stay `ingesting` with the reason recorded; sync's
+      // stale-takeover picks it up and retries the finalize.
+      const note =
+        'Items ingested, but the Apify run could not be read to confirm its final status. Left ingesting for sync to re-check.'
+
+      await db
+        .from('runs')
+        .update({
+          item_count: itemCount,
+          leads_new: leadsNew,
+          leads_merged: leadsMerged,
+          items_skipped: skippedTotal,
+          ingest_cursor: cursor,
+          error: note,
+        })
+        .eq('id', runId)
+
+      return {
+        ...base,
+        status: 'ingesting',
+        itemsProcessed: processedThisInvocation,
+        leadsNew: newThisInvocation,
+        leadsMerged: mergedThisInvocation,
+        skipped,
+        lost,
+        replayed,
+        cursor,
+        continued: false,
+        note,
+      }
+    }
+
     if (costActual === null && isPricedSource(run.source)) {
-      const billable = Number.isFinite(datasetTotal)
-        ? Math.max(itemCount, datasetTotal)
-        : itemCount
+      const billable =
+        datasetTotal !== null ? Math.max(itemCount, datasetTotal) : itemCount
       costActual = actualCostFromItemCount(run.source, billable)
     }
 
@@ -773,6 +1066,7 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
         item_count: itemCount,
         leads_new: leadsNew,
         leads_merged: leadsMerged,
+        items_skipped: skippedTotal,
         ingest_cursor: cursor,
         cost_actual: costActual,
         error,
@@ -782,6 +1076,12 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
     if (skipped > 0) {
       console.warn(`[ingest] run ${runId}: skipped ${skipped} unmappable item(s).`)
     }
+    if (lost > 0) {
+      console.error(`[ingest] run ${runId}: LOST ${lost} item(s) — see errors above.`)
+    }
+    if (replayed > 0) {
+      console.log(`[ingest] run ${runId}: skipped ${replayed} already-ingested item(s) on resume.`)
+    }
 
     return {
       ...base,
@@ -790,6 +1090,8 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
       leadsNew: newThisInvocation,
       leadsMerged: mergedThisInvocation,
       skipped,
+      lost,
+      replayed,
       cursor,
       continued: false,
     }
@@ -810,6 +1112,8 @@ export async function ingestRun(db: Db, runId: string): Promise<IngestResult> {
       leadsNew: newThisInvocation,
       leadsMerged: mergedThisInvocation,
       skipped,
+      lost,
+      replayed,
       cursor,
       continued: false,
       error: message,
