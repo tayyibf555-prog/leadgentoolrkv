@@ -1,13 +1,19 @@
 import type { Metadata } from 'next'
-import { MessageSquareIcon } from 'lucide-react'
 
-import { EmptyState } from '@/components/shell/empty-state'
+import { ChatView } from '@/components/chat/chat-view'
 import { PageHeader } from '@/components/shell/page-header'
 
 export const metadata: Metadata = {
   title: 'Chat · Lead Gen Co-Pilot',
 }
 
+/**
+ * The co-pilot, as a single conversation.
+ *
+ * There is deliberately no `/chat/[id]` routing yet: the transcript lives in
+ * the client for now (see `ChatView`), so a chat id would address something
+ * that cannot be reloaded. Threading lands with durable persistence.
+ */
 export default function ChatPage() {
   return (
     <>
@@ -15,11 +21,7 @@ export default function ChatPage() {
         title="Chat"
         description="Describe the leads you want; approve the plan before anything is spent."
       />
-      <EmptyState
-        icon={MessageSquareIcon}
-        title="The co-pilot is not wired up yet"
-        description="Coming in a later phase."
-      />
+      <ChatView />
     </>
   )
 }

@@ -1,0 +1,396 @@
+'use client'
+
+/**
+ * The co-pilot conversation.
+ *
+ * **The client owns the history.** Every request carries the full prior
+ * content-block array, and the server replays exactly what it is sent. That is
+ * why `historyRef` holds raw Anthropic blocks — thinking blocks included and
+ * unmodified — rather than the prettier shape this component renders from: the
+ * API rejects edited thinking blocks, and dropping them breaks the next turn.
+ *
+ * Consequence worth stating out loud for the demo: a page refresh loses the
+ * conversation. Persistence exists on the server but is best-effort in this
+ * environment, so the durable transcript is not wired to the UI yet.
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { AlertTriangleIcon, CheckCircle2Icon, SparklesIcon } from 'lucide-react'
+
+import { Composer, type ComposerHandle } from '@/components/chat/composer'
+import { Markdown } from '@/components/chat/markdown'
+import { PlanCard, type PlanInput, type PlanResult } from '@/components/chat/plan-card'
+import { cn } from '@/lib/utils'
+
+// --- wire types ------------------------------------------------------------
+
+type ContentBlock = {
+  type: string
+  text?: string
+  id?: string
+  name?: string
+  input?: unknown
+  [key: string]: unknown
+}
+
+type ApiMessage = { role: 'user' | 'assistant'; content: ContentBlock[] }
+
+type UiMessage =
+  | { id: string; role: 'user'; text: string }
+  | { id: string; role: 'assistant'; blocks: ContentBlock[] }
+
+const STARTERS = [
+  'SaaS founders in the UK, 10–50 employees',
+  'Dentists in Manchester with websites',
+  'Marketing agencies in London using HubSpot',
+]
+
+const TOOL_STATUS: Record<string, string> = {
+  propose_search_plan: 'Drafting search plan…',
+  estimate_cost: 'Pricing the sources…',
+  start_run: 'Checking the approval gate…',
+  get_run_status: 'Checking run status…',
+}
+
+let messageCounter = 0
+function nextId(prefix: string) {
+  messageCounter += 1
+  return `${prefix}-${messageCounter}`
+}
+
+export function ChatView() {
+  const [messages, setMessages] = useState<UiMessage[]>([])
+  const [toolResults, setToolResults] = useState<Record<string, PlanResult>>({})
+  const [streamingText, setStreamingText] = useState('')
+  const [activeTool, setActiveTool] = useState<string | null>(null)
+  const [isStreaming, setIsStreaming] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const historyRef = useRef<ApiMessage[]>([])
+  const abortRef = useRef<AbortController | null>(null)
+  const composerRef = useRef<ComposerHandle>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const pinnedToBottomRef = useRef(true)
+
+  // Auto-scroll, but only while the user is already at the bottom. Yanking the
+  // viewport back down while someone is reading earlier output is the single
+  // most irritating thing a chat UI can do.
+  useEffect(() => {
+    const node = scrollRef.current
+    if (!node || !pinnedToBottomRef.current) return
+    node.scrollTop = node.scrollHeight
+  }, [messages, streamingText, activeTool])
+
+  const handleScroll = useCallback(() => {
+    const node = scrollRef.current
+    if (!node) return
+    const distanceFromBottom =
+      node.scrollHeight - node.scrollTop - node.clientHeight
+    pinnedToBottomRef.current = distanceFromBottom < 80
+  }, [])
+
+  const runTurn = useCallback(async () => {
+    const controller = new AbortController()
+    abortRef.current = controller
+    setIsStreaming(true)
+    setError(null)
+
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: historyRef.current }),
+        signal: controller.signal,
+      })
+
+      if (!response.ok || !response.body) {
+        throw new Error(`The co-pilot is unreachable (${response.status}).`)
+      }
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const frames = buffer.split('\n\n')
+        buffer = frames.pop() ?? ''
+
+        for (const frame of frames) {
+          const line = frame.trim()
+          if (!line.startsWith('data:')) continue
+
+          let event: Record<string, unknown>
+          try {
+            event = JSON.parse(line.slice(5).trim())
+          } catch {
+            continue
+          }
+
+          switch (event.type) {
+            case 'text_delta':
+              setStreamingText((current) => current + String(event.text ?? ''))
+              break
+
+            case 'tool_call':
+              setActiveTool(String(event.tool ?? ''))
+              break
+
+            case 'tool_result': {
+              const id = String(event.tool_use_id ?? '')
+              setToolResults((current) => ({
+                ...current,
+                [id]: (event.result ?? {}) as PlanResult,
+              }))
+              setActiveTool(null)
+              break
+            }
+
+            case 'assistant_message': {
+              const blocks = (event.content ?? []) as ContentBlock[]
+              // Verbatim into the API history — this is the payload the next
+              // request replays. The UI copy is the same array, read-only.
+              historyRef.current = [
+                ...historyRef.current,
+                { role: 'assistant', content: blocks },
+              ]
+              setStreamingText('')
+              setMessages((current) => [
+                ...current,
+                { id: nextId('a'), role: 'assistant', blocks },
+              ])
+              break
+            }
+
+            case 'error':
+              setError(String(event.message ?? 'Something went wrong.'))
+              break
+
+            default:
+              break
+          }
+        }
+      }
+    } catch (caught) {
+      if ((caught as Error)?.name !== 'AbortError') {
+        setError(
+          caught instanceof Error ? caught.message : 'The co-pilot hit an error.',
+        )
+      }
+    } finally {
+      setIsStreaming(false)
+      setActiveTool(null)
+      setStreamingText('')
+      abortRef.current = null
+    }
+  }, [])
+
+  const send = useCallback(
+    (text: string) => {
+      pinnedToBottomRef.current = true
+      historyRef.current = [
+        ...historyRef.current,
+        { role: 'user', content: [{ type: 'text', text }] },
+      ]
+      setMessages((current) => [
+        ...current,
+        { id: nextId('u'), role: 'user', text },
+      ])
+      void runTurn()
+    },
+    [runTurn],
+  )
+
+  const handleApprove = useCallback(
+    async (segmentId: string, stage: string) => {
+      const response = await fetch(
+        `/api/segments/${encodeURIComponent(segmentId)}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stage }),
+        },
+      )
+
+      if (!response.ok) throw new Error('Approval failed.')
+
+      // The marker is what unlocks `start_run` server-side. It goes through the
+      // normal message path so the model sees it in history, exactly as it
+      // would any other user turn.
+      send(
+        `[APPROVED stage=${stage} segment=${segmentId}] Approved via the dashboard — proceed.`,
+      )
+    },
+    [send],
+  )
+
+  const focusComposer = useCallback(() => composerRef.current?.focus(), [])
+
+  const stop = useCallback(() => abortRef.current?.abort(), [])
+
+  const isEmpty = messages.length === 0
+
+  return (
+    // A definite height, not just `flex-1`. The app shell's `body` is
+    // `min-h-full`, which is a floor rather than a fixed height, so a flex
+    // chain alone lets the transcript push the whole document taller than the
+    // viewport and the page scrolls behind the composer. Subtracting the
+    // h-12 PageHeader pins the conversation so only the message list scrolls.
+    <div className="flex h-[calc(100dvh-3rem)] min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        <div className="mx-auto w-full max-w-3xl px-4 py-6">
+          {isEmpty ? (
+            <div className="pt-10">
+              <div className="mb-4 flex items-center gap-2">
+                <div
+                  aria-hidden
+                  className="grid size-7 place-items-center rounded-lg bg-primary text-primary-foreground"
+                >
+                  <SparklesIcon className="size-4" />
+                </div>
+                <h2 className="text-[15px] font-semibold tracking-tight">
+                  What kind of leads do you need?
+                </h2>
+              </div>
+              <p className="mb-5 max-w-lg text-[13px] leading-relaxed text-muted-foreground">
+                Describe them in plain English. I&apos;ll turn that into a
+                structured profile and a costed search plan — and nothing runs
+                until you approve it.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {STARTERS.map((starter) => (
+                  <button
+                    key={starter}
+                    type="button"
+                    onClick={() => send(starter)}
+                    className="rounded-full border bg-card px-3 py-1.5 text-[12.5px] text-foreground/80 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+                  >
+                    {starter}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {messages.map((message) =>
+                message.role === 'user' ? (
+                  <UserTurn key={message.id} text={message.text} />
+                ) : (
+                  <AssistantTurn
+                    key={message.id}
+                    blocks={message.blocks}
+                    toolResults={toolResults}
+                    onApprove={handleApprove}
+                    onRequestChanges={focusComposer}
+                  />
+                ),
+              )}
+
+              {streamingText ? (
+                <div className="text-[13.5px]">
+                  <Markdown>{streamingText}</Markdown>
+                  <span className="ml-0.5 inline-block h-3.5 w-[2px] translate-y-0.5 animate-pulse bg-foreground/70 align-middle" />
+                </div>
+              ) : null}
+
+              {activeTool ? (
+                <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground">
+                  <span className="size-1.5 animate-pulse rounded-full bg-foreground/40" />
+                  {TOOL_STATUS[activeTool] ?? 'Working…'}
+                </div>
+              ) : null}
+
+              {isStreaming && !streamingText && !activeTool ? (
+                <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground">
+                  <span className="size-1.5 animate-pulse rounded-full bg-foreground/40" />
+                  Thinking…
+                </div>
+              ) : null}
+
+              {error ? (
+                <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[12.5px] text-destructive">
+                  <AlertTriangleIcon className="mt-px size-3.5 shrink-0" />
+                  <span>{error}</span>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <Composer
+        ref={composerRef}
+        onSend={send}
+        onStop={stop}
+        isStreaming={isStreaming}
+      />
+    </div>
+  )
+}
+
+/** Approval markers are machine text; showing the raw string would look broken. */
+function UserTurn({ text }: { text: string }) {
+  if (text.startsWith('[APPROVED')) {
+    return (
+      <div className="flex justify-end">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
+          <CheckCircle2Icon className="size-3.5" />
+          Plan approved in the dashboard
+        </span>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex justify-end">
+      <div className="max-w-[85%] rounded-2xl rounded-br-md bg-muted px-3.5 py-2 text-[13.5px] leading-relaxed">
+        {text}
+      </div>
+    </div>
+  )
+}
+
+function AssistantTurn({
+  blocks,
+  toolResults,
+  onApprove,
+  onRequestChanges,
+}: {
+  blocks: ContentBlock[]
+  toolResults: Record<string, PlanResult>
+  onApprove: (segmentId: string, stage: string) => Promise<void>
+  onRequestChanges: () => void
+}) {
+  return (
+    <div className={cn('space-y-1')}>
+      {blocks.map((block, index) => {
+        if (block.type === 'text' && block.text?.trim()) {
+          return <Markdown key={index}>{block.text}</Markdown>
+        }
+
+        if (block.type === 'tool_use' && block.name === 'propose_search_plan') {
+          return (
+            <PlanCard
+              key={index}
+              input={block.input as PlanInput}
+              result={toolResults[String(block.id)]}
+              onApprove={onApprove}
+              onRequestChanges={onRequestChanges}
+            />
+          )
+        }
+
+        // thinking blocks and other tool calls carry no user-facing content —
+        // they still live in the API history, they just do not render.
+        return null
+      })}
+    </div>
+  )
+}
